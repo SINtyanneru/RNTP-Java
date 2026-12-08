@@ -170,6 +170,9 @@ public class Main {
 			System.out.println("throughput: " + (total_bytes * 8 / elapsed_ms / 1000) + " Mbps (" + (total_bytes / elapsed_ms / 1000) + " MB/s)");
 		}
 		System.out.println("sent packets: " + rntp.get_stat_sent_packets() + ", resend rounds: " + rntp.get_stat_resend_rounds());
+		if (congestion) {
+			System.out.println("packet window: " + rntp.get_stat_packet_window() + " /10ms, congestion shrinks: " + rntp.get_stat_congestion_shrinks());
+		}
 		rntp.stop();
 	}
 

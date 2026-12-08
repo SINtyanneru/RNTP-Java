@@ -12,6 +12,25 @@ class ReedSolomon {
 		return GF256.inv(r ^ (m + i));
 	}
 
+	//パリティ生成（元データから直接読む版）。block_offsetは先頭ブロック番号、範囲外はゼロとして扱う。
+	//結果はparity_outのparity_offsetからm*block_sizeバイトに書く。
+	static void encode_from(byte[] source, int block_offset, int k, int m, int block_size, byte[] parity_out, int parity_offset) {
+		for (int r = 0; r < m; r++) {
+			int parity_base = parity_offset + r * block_size;
+			for (int i = 0; i < k; i++) {
+				int coef = cauchy(r, i, m);
+				if (coef == 0) continue;
+				byte[] table = GF256.mul_table(coef);
+				int data_base = (block_offset + i) * block_size;
+				int available = Math.min(block_size, source.length - data_base);
+				if (available <= 0) continue;
+				for (int j = 0; j < available; j++) {
+					parity_out[parity_base + j] ^= table[source[data_base + j] & 0xFF];
+				}
+			}
+		}
+	}
+
 	//パリティ生成。data_block_listはk個（末尾グループはゼロ埋め済み）、戻り値はm個のパリティブロック
 	static byte[][] encode(byte[][] data_block_list, int k, int m, int block_size) {
 		byte[][] parity_block_list = new byte[m][block_size];

@@ -48,6 +48,7 @@ public class RNTP {
 	private long stat_received_packets;
 	private long stat_resend_rounds;
 	private long stat_decodes;
+	private long stat_congestion_shrinks;
 
 	public long get_stat_sent_packets() {
 		return stat_sent_packets;
@@ -63,6 +64,19 @@ public class RNTP {
 
 	public long get_stat_decodes() {
 		return stat_decodes;
+	}
+
+	public long get_stat_congestion_shrinks() {
+		return stat_congestion_shrinks;
+	}
+
+	//輻輳制御の現在のパケット窓（10msあたり。宛先が複数なら最大値、無ければ0）
+	public int get_stat_packet_window() {
+		int max_window = 0;
+		for (CongestionState congestion : congestion_map.values()) {
+			if (congestion.packet_window > max_window) max_window = congestion.packet_window;
+		}
+		return max_window;
 	}
 
 	//設定
@@ -139,7 +153,7 @@ public class RNTP {
 	//輻輳制御の状態（宛先ごと）
 	private static class CongestionState {
 		int inflight_limit = 8; //同時送信メッセージ数の上限
-		int packet_window = 500; //10msあたりに送ってよいパケット数
+		int packet_window = 200; //10msあたりに送ってよいパケット数
 		long next_pacing_nano; //次にパケットを送ってよい時刻
 		long last_shrink_nano; //最後に窓を狭めた時刻
 		long last_pacing_nano; //最後にトークンを補充した時刻
@@ -202,8 +216,7 @@ public class RNTP {
 		int m;
 		long block_total; //N
 		long group_total; //G
-		byte[][] data_block_list; //N個
-		byte[][][] parity_block_list; //グループごとm個
+		byte[] parity_data; //全グループのパリティ（G*m*64バイト）
 
 		boolean waiting_ready = true; //true: 0x02待ち、false: 既読待ち
 		long start_nano;
@@ -215,6 +228,7 @@ public class RNTP {
 		TreeSet<Long> pending_resend_set = new TreeSet<Long>();
 		long resend_deadline_nano; //0なら未設定
 		boolean started; //輻輳制御で待機中はfalse
+		boolean first_send_done; //初回送信（0x07まで）を送り切った
 		java.util.ArrayDeque<byte[]> pacing_queue = new java.util.ArrayDeque<byte[]>();
 	}
 
@@ -284,6 +298,11 @@ public class RNTP {
 
 	public void set_stall_resend_request_ms(long ms) {
 		this.stall_resend_request_ms = ms;
+	}
+
+	//テスト用: 再送ラウンド上限の差し替え
+	void set_max_round_count(int max_round_count) {
+		this.max_round_count = max_round_count;
 	}
 
 	//タイマーの設定（テスト・調整用）
@@ -448,7 +467,7 @@ public class RNTP {
 	private void process_inject_queue() {
 		InjectedPacket packet;
 		while ((packet = inject_queue.poll()) != null) {
-			process_packet(packet.data, packet.from);
+			process_packet(ByteBuffer.wrap(packet.data), packet.from);
 		}
 	}
 
@@ -483,25 +502,10 @@ public class RNTP {
 		state.group_total = group_total;
 		state.start_nano = System.nanoTime();
 
-		//データブロックに分割する（最終ブロックはゼロ埋め）
-		state.data_block_list = new byte[(int) block_total][64];
-		for (int i = 0; i < block_total; i++) {
-			int offset = i * 64;
-			int length = Math.min(64, request.data.length - offset);
-			System.arraycopy(request.data, offset, state.data_block_list[i], 0, length);
-		}
-
-		//グループごとにパリティを生成する（末尾グループはゼロ埋めダミー込み）
-		state.parity_block_list = new byte[(int) group_total][m][64];
+		//グループごとにパリティを生成する（元データから直接読み、末尾はゼロ埋め扱い）
+		state.parity_data = new byte[(int) (group_total * m * 64)];
 		for (int g = 0; g < group_total; g++) {
-			byte[][] group_block_list = new byte[k][64];
-			for (int i = 0; i < k; i++) {
-				long index = (long) g * k + i;
-				if (index < block_total) {
-					group_block_list[i] = state.data_block_list[(int) index];
-				}
-			}
-			state.parity_block_list[g] = ReedSolomon.encode(group_block_list, k, m, 64);
+			ReedSolomon.encode_from(request.data, g * k, k, m, 64, state.parity_data, g * m * 64);
 		}
 
 		sender_map.put(state.message_id, state);
@@ -584,9 +588,13 @@ public class RNTP {
 		put_long_be(packet, 1, state.message_id);
 		put_int_be(packet, 9, (int) seq);
 		if (t < k) {
-			System.arraycopy(state.data_block_list[(int) (g * k + t)], 0, packet, 13, 64);
+			int offset = (int) ((g * k + t) * 64);
+			int length = Math.min(64, state.data.length - offset);
+			if (length > 0) {
+				System.arraycopy(state.data, offset, packet, 13, length);
+			}
 		} else {
-			System.arraycopy(state.parity_block_list[(int) g][(int) (t - k)], 0, packet, 13, 64);
+			System.arraycopy(state.parity_data, (int) ((g * m + (t - k)) * 64), packet, 13, 64);
 		}
 		return packet;
 	}
@@ -648,6 +656,9 @@ public class RNTP {
 			}
 		}
 		enqueue_block_packet(state, build_simple_packet(0x07, state.message_id));
+		if (congestion_control_enable == false) {
+			state.first_send_done = true;
+		}
 	}
 
 	//ブロックパケットを送る（輻輳制御ON時はペーシングキューへ）
@@ -671,7 +682,7 @@ public class RNTP {
 			//トークンバケット: 経過時間に応じて窓の割合で補充する（上限は窓1つ分）
 			if (congestion.last_pacing_nano == 0) congestion.last_pacing_nano = now;
 			double refill = (double) congestion.packet_window * (now - congestion.last_pacing_nano) / 10000000.0;
-			congestion.pacing_tokens = Math.min(congestion.packet_window, congestion.pacing_tokens + refill);
+			congestion.pacing_tokens = Math.min(Math.max(10, congestion.packet_window / 10), congestion.pacing_tokens + refill);
 			congestion.last_pacing_nano = now;
 			int budget = (int) congestion.pacing_tokens;
 			int budget_start = budget;
@@ -694,7 +705,11 @@ public class RNTP {
 			}
 			congestion.pacing_tokens -= (budget_start - budget);
 			for (SenderState state : sender_list) {
-				if (state.pacing_queue.isEmpty() == false) remains = true;
+				if (state.pacing_queue.isEmpty() == false) {
+					remains = true;
+				} else if (state.waiting_ready == false) {
+					state.first_send_done = true;
+				}
 			}
 			if (remains) {
 				congestion.next_pacing_nano = now + pacing_interval_ms * 1000000L;
@@ -736,9 +751,11 @@ public class RNTP {
 		} else if (loss_ratio < 0.1) {
 			congestion.packet_window = Math.max(50, congestion.packet_window * 85 / 100);
 			congestion.inflight_limit = Math.max(1, congestion.inflight_limit - 1);
+			stat_congestion_shrinks++;
 		} else {
 			congestion.packet_window = Math.max(50, congestion.packet_window * 6 / 10);
 			congestion.inflight_limit = Math.max(1, congestion.inflight_limit / 2);
+			stat_congestion_shrinks++;
 		}
 	}
 
@@ -752,6 +769,7 @@ public class RNTP {
 		congestion.last_shrink_nano = now;
 		congestion.inflight_limit = Math.max(1, congestion.inflight_limit / 2);
 		congestion.packet_window = Math.max(50, congestion.packet_window / 2);
+		stat_congestion_shrinks++;
 	}
 
 	//9バイトの単純信号（0x02/0x05/0x07）を組み立てる
@@ -850,56 +868,57 @@ public class RNTP {
 	}
 
 	//受信したパケットを種別で振り分ける
-	private void process_packet(byte[] received_data, SocketAddress from) {
+	private void process_packet(ByteBuffer buffer, SocketAddress from) {
 		stat_received_packets++;
-		if (received_data.length < 9) return;
+		int length = buffer.remaining();
+		if (length < 9) return;
 
-		int type = received_data[0] & 0xFF;
+		int type = buffer.get(0) & 0xFF;
 		switch (type) {
 			//送信開始
 			case 0x01: {
-				process_start_packet(received_data, from);
+				process_start_packet(buffer, from);
 				break;
 			}
 
 			//受信準備完了
 			case 0x02: {
-				if (received_data.length != 9) break;
-				long message_id = get_long_be(received_data, 1);
+				if (length != 9) break;
+				long message_id = buffer.getLong(1);
 				process_ready_packet(message_id, from);
 				break;
 			}
 
 			//データ
 			case 0x03: {
-				process_block_packet(received_data, from, false);
+				process_block_packet(buffer, from, false);
 				break;
 			}
 
 			//パリティ
 			case 0x04: {
-				process_block_packet(received_data, from, true);
+				process_block_packet(buffer, from, true);
 				break;
 			}
 
 			//既読
 			case 0x05: {
-				if (received_data.length != 9) break;
-				long message_id = get_long_be(received_data, 1);
+				if (length != 9) break;
+				long message_id = buffer.getLong(1);
 				process_receipt_packet(message_id, from);
 				break;
 			}
 
 			//再送要求
 			case 0x06: {
-				process_resend_request_packet(received_data, from);
+				process_resend_request_packet(buffer, from);
 				break;
 			}
 
 			//送信終了
 			case 0x07: {
-				if (received_data.length != 9) break;
-				long message_id = get_long_be(received_data, 1);
+				if (length != 9) break;
+				long message_id = buffer.getLong(1);
 				process_end_packet(message_id, from);
 				break;
 			}
@@ -943,12 +962,13 @@ public class RNTP {
 	}
 
 	//送信側: 0x06受信
-	private void process_resend_request_packet(byte[] received_data, SocketAddress from) {
-		if (received_data.length < 13) return;
-		long message_id = get_long_be(received_data, 1);
-		long count = get_uint_be(received_data, 9);
+	private void process_resend_request_packet(ByteBuffer buffer, SocketAddress from) {
+		int length = buffer.remaining();
+		if (length < 13) return;
+		long message_id = buffer.getLong(1);
+		long count = buffer.getInt(9) & 0xFFFFFFFFL;
 		if (count == 0) return;
-		if (received_data.length != 13 + 4 * count) return;
+		if (length != 13 + 4 * count) return;
 
 		SenderState state = sender_map.get(message_id);
 		if (state == null || state.started == false) return;
@@ -970,7 +990,7 @@ public class RNTP {
 
 		//名指し番号の和集合をためて、少し待ってからまとめて再送する
 		for (long i = 0; i < count; i++) {
-			long seq = get_uint_be(received_data, (int) (13 + 4 * i));
+			long seq = buffer.getInt((int) (13 + 4 * i)) & 0xFFFFFFFFL;
 			if (is_expected_seq(seq, state.block_total, state.k, state.m)) {
 				state.pending_resend_set.add(seq);
 			}
@@ -985,7 +1005,7 @@ public class RNTP {
 		state.resend_deadline_nano = 0;
 		if (state.pending_resend_set.isEmpty()) return;
 		stat_resend_rounds++;
-		if (count_round(state) == false) return;
+		if (state.first_send_done && count_round(state) == false) return;
 
 		congestion_on_resend(state.dest, state.pending_resend_set.size(), state.group_total * (state.k + state.m));
 		for (Long seq : state.pending_resend_set) {
@@ -997,15 +1017,15 @@ public class RNTP {
 	}
 
 	//受信側: 0x01受信
-	private void process_start_packet(byte[] received_data, SocketAddress from) {
-		if (received_data.length != 28) return;
+	private void process_start_packet(ByteBuffer buffer, SocketAddress from) {
+		if (buffer.remaining() != 28) return;
 
-		int version = received_data[1] & 0xFF;
-		long message_id = get_long_be(received_data, 2);
-		long reply_message_id = get_long_be(received_data, 10);
-		long size = get_long_be(received_data, 18);
-		int k_count = received_data[26] & 0xFF;
-		int m_count = received_data[27] & 0xFF;
+		int version = buffer.get(1) & 0xFF;
+		long message_id = buffer.getLong(2);
+		long reply_message_id = buffer.getLong(10);
+		long size = buffer.getLong(18);
+		int k_count = buffer.get(26) & 0xFF;
+		int m_count = buffer.get(27) & 0xFF;
 
 		//重複0x01への3分岐応答
 		if (is_completed(from, message_id)) {
@@ -1062,10 +1082,10 @@ public class RNTP {
 	}
 
 	//受信側: 0x03/0x04受信
-	private void process_block_packet(byte[] received_data, SocketAddress from, boolean is_parity) {
-		if (received_data.length != 77) return;
-		long message_id = get_long_be(received_data, 1);
-		long seq = get_uint_be(received_data, 9);
+	private void process_block_packet(ByteBuffer buffer, SocketAddress from, boolean is_parity) {
+		if (buffer.remaining() != 77) return;
+		long message_id = buffer.getLong(1);
+		long seq = buffer.getInt(9) & 0xFFFFFFFFL;
 
 		ReceiverState state = get_receiver(from, message_id);
 		if (state == null) return;
@@ -1081,7 +1101,8 @@ public class RNTP {
 
 		state.last_activity_nano = System.nanoTime();
 
-		byte[] body = Arrays.copyOfRange(received_data, 13, 77);
+		byte[] body = new byte[64];
+		buffer.get(13, body);
 		boolean is_new = false;
 		if (seq_is_parity) {
 			if (state.group_parity_block_list[(int) g][(int) (t - k)] == null) {
@@ -1346,7 +1367,8 @@ public class RNTP {
 					}
 				}
 				if (count_round(state) == false) continue;
-				congestion_on_loss(state.dest);
+				//応答が来ている間の再送タイマーは制御パケット欠落の回復であって経路の輻輳ではないので、窓は狭めない
+				if (state.response_since_send == false) congestion_on_loss(state.dest);
 				send_start_packet(state);
 				state.response_since_send = false;
 				state.retransmit_deadline_nano = now + jittered_retransmit_nano();
@@ -1468,10 +1490,7 @@ public class RNTP {
 					if (from == null) break;
 
 					buffer.flip();
-					byte[] received_data = new byte[buffer.remaining()];
-					buffer.get(received_data);
-
-					process_packet(received_data, from);
+					process_packet(buffer, from);
 				}
 			}
 			selector.selectedKeys().clear();

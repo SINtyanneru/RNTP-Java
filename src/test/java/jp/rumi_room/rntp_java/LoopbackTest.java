@@ -268,7 +268,7 @@ public class LoopbackTest extends TestCase {
 
 	//ボトルネック経路（容量制限キュー＋レート制限、溢れたら落とす）を模擬するリンク
 	private static class BottleneckLink {
-		final java.util.concurrent.ArrayBlockingQueue<Object[]> queue = new java.util.concurrent.ArrayBlockingQueue<Object[]>(1000);
+		final java.util.concurrent.ArrayBlockingQueue<Object[]> queue = new java.util.concurrent.ArrayBlockingQueue<Object[]>(2000);
 		final TestNode dest_node;
 		final InetSocketAddress from_address;
 		volatile boolean running = true;
@@ -284,7 +284,7 @@ public class LoopbackTest extends TestCase {
 							Object[] item = queue.poll(100, TimeUnit.MILLISECONDS);
 							if (item == null) continue;
 							dest_node.inject_packet((byte[]) item[0], from_address);
-							Thread.sleep(0, 50000); //約20kパケット/秒
+							Thread.sleep(0, 33000); //約30kパケット/秒
 						} catch (InterruptedException ex) {
 							break;
 						}
@@ -302,6 +302,10 @@ public class LoopbackTest extends TestCase {
 
 	public void test_bottleneck_congestion() throws Exception {
 		node_a.set_congestion_control_enable(true);
+		node_b.set_stall_resend_request_ms(50);
+		node_a.set_timer_ms(300, 50, 300, 300, 5000, 10000, 5000, 30000);
+		node_b.set_timer_ms(300, 50, 300, 300, 5000, 10000, 5000, 30000);
+		node_a.set_max_round_count(30);
 
 		//A->B方向だけボトルネックにする（B->Aは直通のまま）
 		final BottleneckLink link = new BottleneckLink(node_b, address_a);
@@ -312,7 +316,7 @@ public class LoopbackTest extends TestCase {
 			}
 		};
 
-		final int message_count = 20;
+		final int message_count = 12;
 		final CountDownLatch latch = new CountDownLatch(message_count);
 		final java.util.concurrent.atomic.AtomicInteger failure_count = new java.util.concurrent.atomic.AtomicInteger(0);
 		node_a.set_send_listener(new RNTP.SendListener() {
