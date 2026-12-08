@@ -781,8 +781,8 @@ public class RNTP {
 		congestion.rate_sample_nano = now;
 		congestion.rate_sample_packets = 0;
 
-		//窓はレートの15%増しを狙う（探りを入れる）。1回で動かす幅は半分〜2倍まで
-		int target = (int) (rate_pps * 0.0115);
+		//窓はレートの5%増しを狙う（探りを入れる）。1回で動かす幅は0.7〜2倍まで
+		int target = (int) (rate_pps * 0.0105);
 		int low = congestion.packet_window * 7 / 10;
 		int high = congestion.packet_window * 2;
 		if (target < low) target = low;
@@ -816,7 +816,17 @@ public class RNTP {
 		congestion_rate_sample(congestion, delta);
 		state.last_delivered_total = delivered_total;
 
-		//欠損による縮小はしない（届いたレートが落ちれば窓も追随する）
+		//欠損率が高いときは窓を割り引く（パリティの欠損は見積もりに見えないため）
+		if (round_sent_count >= 100) {
+			double loss_ratio = (double) missing_count / (double) round_sent_count;
+			if (loss_ratio > 1.0) loss_ratio = 1.0;
+			long now = System.nanoTime();
+			if (loss_ratio > 0.15 && now - congestion.last_shrink_nano >= 500 * 1000000L) {
+				congestion.last_shrink_nano = now;
+				stat_congestion_shrinks++;
+				congestion.packet_window = Math.max(50, (int) (congestion.packet_window * (1.0 - loss_ratio / 2)));
+			}
+		}
 	}
 
 	//輻輳制御: 再送要求・タイムアウトで窓を狭める（短時間の連続縮小は間引く）
