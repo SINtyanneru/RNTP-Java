@@ -689,7 +689,7 @@ public class RNTP {
 			//トークンバケット: 経過時間に応じて窓の割合で補充する（上限は窓1つ分）
 			if (congestion.last_pacing_nano == 0) congestion.last_pacing_nano = now;
 			double refill = (double) congestion.packet_window * (now - congestion.last_pacing_nano) / 10000000.0;
-			congestion.pacing_tokens = Math.min(Math.max(10, congestion.packet_window / 10), congestion.pacing_tokens + refill);
+			congestion.pacing_tokens = Math.min(Math.max(5, congestion.packet_window / 20), congestion.pacing_tokens + refill);
 			congestion.last_pacing_nano = now;
 			int budget = (int) congestion.pacing_tokens;
 			int budget_start = budget;
@@ -730,7 +730,7 @@ public class RNTP {
 		CongestionState congestion = congestion_map.get(dest);
 		if (congestion == null) return;
 		if (congestion.inflight_limit < 32) congestion.inflight_limit++;
-		int growth = (int) Math.min(congestion.packet_window / 2, Math.max(10, delivered_packets / 30));
+		int growth = (int) Math.min(congestion.packet_window / 4, Math.max(5, delivered_packets / 100));
 		congestion.packet_window += growth;
 		if (congestion.packet_window > 2000) congestion.packet_window = 2000;
 	}
@@ -752,10 +752,10 @@ public class RNTP {
 		congestion.last_shrink_nano = now;
 		stat_congestion_shrinks++;
 		if (loss_ratio < 0.1) {
-			congestion.packet_window = Math.max(50, congestion.packet_window * 85 / 100);
+			congestion.packet_window = Math.max(50, congestion.packet_window * 8 / 10);
 			congestion.inflight_limit = Math.max(1, congestion.inflight_limit - 1);
 		} else {
-			congestion.packet_window = Math.max(50, congestion.packet_window * 6 / 10);
+			congestion.packet_window = Math.max(50, congestion.packet_window / 2);
 			congestion.inflight_limit = Math.max(1, congestion.inflight_limit / 2);
 		}
 	}
@@ -1452,6 +1452,7 @@ public class RNTP {
 		ByteBuffer buffer = ByteBuffer.allocate(65535);
 
 		while (loop_worker_enable) {
+			stat_loop_iterations++;
 			long nearest_deadline = nearest_deadline_nano();
 			long wait_ms = next_timer_wait_ms(nearest_deadline);
 			try {
