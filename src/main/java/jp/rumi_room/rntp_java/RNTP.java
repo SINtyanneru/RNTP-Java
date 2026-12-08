@@ -114,8 +114,8 @@ public class RNTP {
 
 	//輻輳制御の状態（宛先ごと）
 	private static class CongestionState {
-		int inflight_limit = 4; //同時送信メッセージ数の上限
-		int packet_window = 100; //10msあたりに送ってよいパケット数
+		int inflight_limit = 8; //同時送信メッセージ数の上限
+		int packet_window = 500; //10msあたりに送ってよいパケット数
 		long next_pacing_nano; //次にパケットを送ってよい時刻
 		long last_shrink_nano; //最後に窓を狭めた時刻
 	}
@@ -669,8 +669,29 @@ public class RNTP {
 		CongestionState congestion = congestion_map.get(dest);
 		if (congestion == null) return;
 		congestion.inflight_limit++;
-		congestion.packet_window += Math.max(1, congestion.packet_window / 16);
-		if (congestion.packet_window > 10000) congestion.packet_window = 10000;
+		congestion.packet_window += Math.max(10, congestion.packet_window / 4);
+		if (congestion.packet_window > 20000) congestion.packet_window = 20000;
+	}
+
+	//輻輳制御: 再送要求では欠損率に応じて窓を狭める
+	private void congestion_on_resend(InetSocketAddress dest, int missing_count, long total_count) {
+		if (congestion_control_enable == false) return;
+		CongestionState congestion = congestion_map.get(dest);
+		if (congestion == null) return;
+		long now = System.nanoTime();
+		if (now - congestion.last_shrink_nano < 100 * 1000000L) return;
+		congestion.last_shrink_nano = now;
+
+		double loss_ratio = total_count > 0 ? (double) missing_count / (double) total_count : 1.0;
+		if (loss_ratio < 0.02) {
+			congestion.packet_window = Math.max(50, congestion.packet_window * 9 / 10);
+		} else if (loss_ratio < 0.1) {
+			congestion.packet_window = Math.max(50, congestion.packet_window * 3 / 4);
+			congestion.inflight_limit = Math.max(1, congestion.inflight_limit - 1);
+		} else {
+			congestion.packet_window = Math.max(50, congestion.packet_window / 2);
+			congestion.inflight_limit = Math.max(1, congestion.inflight_limit / 2);
+		}
 	}
 
 	//輻輳制御: 再送要求・タイムアウトで窓を狭める（短時間の連続縮小は間引く）
@@ -916,7 +937,7 @@ public class RNTP {
 		if (state.pending_resend_set.isEmpty()) return;
 		if (count_round(state) == false) return;
 
-		congestion_on_loss(state.dest);
+		congestion_on_resend(state.dest, state.pending_resend_set.size(), state.group_total * (state.k + state.m));
 		for (Long seq : state.pending_resend_set) {
 			enqueue_block_packet(state, build_block_packet(state, seq));
 		}
