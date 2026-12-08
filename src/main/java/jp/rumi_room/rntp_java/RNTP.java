@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.channels.DatagramChannel;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
@@ -129,6 +130,18 @@ public class RNTP {
 		switch (type) {
 			//送信開始
 			case 0x01: {
+				if (received_data.length != 28) break;
+
+				int version = received_data[1] & 0xFF;
+				if (version == 0x01) break;
+
+				long message_id = ByteBuffer.wrap(received_data, 2, 8).order(ByteOrder.BIG_ENDIAN).getLong();
+				long reply_message_id = ByteBuffer.wrap(received_data, 10, 8).order(ByteOrder.BIG_ENDIAN).getLong();
+				long size = ByteBuffer.wrap(received_data, 18, 8).order(ByteOrder.BIG_ENDIAN).getLong();
+				int k_count = received_data[26] & 0xFF;
+				int m_count = received_data[27] & 0xFF;
+
+				
 				break;
 			}
 
