@@ -32,7 +32,7 @@ public class Main {
 			run_bench_rntp_client(args);
 		} else if (args.length >= 2 && args[0].equals("bench-tcp-server")) {
 			run_bench_tcp_server(Integer.parseInt(args[1]));
-		} else if (args.length >= 5 && args[0].equals("bench-tcp-client")) {
+		} else if (args.length >= 4 && args[0].equals("bench-tcp-client")) {
 			run_bench_tcp_client(args);
 		} else if (args.length >= 5 && args[0].equals("loss-proxy")) {
 			run_loss_proxy(args);
