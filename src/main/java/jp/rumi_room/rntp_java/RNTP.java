@@ -1244,9 +1244,8 @@ public class RNTP {
 		}
 	}
 
-	//一番近いタイマー期限までの待ち時間（ミリ秒）。期限が無ければ-1、期限超過は0
-	private long next_timer_wait_ms() {
-		long now = System.nanoTime();
+	//一番近いタイマー期限（nanoTime）
+	private long nearest_deadline_nano() {
 		long nearest = Long.MAX_VALUE;
 
 		for (SenderState state : sender_map.values()) {
@@ -1289,8 +1288,12 @@ public class RNTP {
 			}
 		}
 
-		if (nearest == Long.MAX_VALUE) return -1;
-		long wait_nano = nearest - now;
+		return nearest;
+	}
+
+	private long next_timer_wait_ms(long nearest) {
+		if (nearest == Long.MAX_VALUE) return 1000;
+		long wait_nano = nearest - System.nanoTime();
 		if (wait_nano <= 0) return 0;
 		return (wait_nano + 999999L) / 1000000L;
 	}
@@ -1396,7 +1399,8 @@ public class RNTP {
 		ByteBuffer buffer = ByteBuffer.allocate(65535);
 
 		while (loop_worker_enable) {
-			long wait_ms = next_timer_wait_ms();
+			long nearest_deadline = nearest_deadline_nano();
+			long wait_ms = next_timer_wait_ms(nearest_deadline);
 			try {
 				if (wait_ms < 0) {
 					selector.select(0);
