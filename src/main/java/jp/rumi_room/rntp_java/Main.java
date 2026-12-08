@@ -121,7 +121,12 @@ public class Main {
 		final AtomicInteger failure_count = new AtomicInteger(0);
 
 		RNTP rntp = new RNTP(my_port);
-		rntp.set_congestion_control_enable(true);
+		boolean congestion = false;
+		for (String arg : args) {
+			if (arg.equals("congestion")) congestion = true;
+		}
+		rntp.set_congestion_control_enable(congestion);
+		System.out.println("congestion control: " + (congestion ? "on" : "off"));
 		rntp.set_send_listener(new RNTP.SendListener() {
 			@Override
 			public void on_send_success(long message_id) {

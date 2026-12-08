@@ -43,6 +43,28 @@ public class RNTP {
 	private MessageListener message_listener;
 	private SendListener send_listener;
 
+	//統計（診断用）
+	private long stat_sent_packets;
+	private long stat_received_packets;
+	private long stat_resend_rounds;
+	private long stat_decodes;
+
+	public long get_stat_sent_packets() {
+		return stat_sent_packets;
+	}
+
+	public long get_stat_received_packets() {
+		return stat_received_packets;
+	}
+
+	public long get_stat_resend_rounds() {
+		return stat_resend_rounds;
+	}
+
+	public long get_stat_decodes() {
+		return stat_decodes;
+	}
+
 	//設定
 	private int default_k = 10;
 	private int default_m = 3;
@@ -814,6 +836,7 @@ public class RNTP {
 
 	//受信したパケットを種別で振り分ける
 	private void process_packet(byte[] received_data, SocketAddress from) {
+		stat_received_packets++;
 		if (received_data.length < 9) return;
 
 		int type = received_data[0] & 0xFF;
