@@ -48,6 +48,7 @@ public class RNTP {
 	private long stat_received_packets;
 	private long stat_resend_rounds;
 	private long stat_decodes;
+	private long stat_loop_iterations;
 	private long stat_congestion_shrinks;
 
 	public long get_stat_sent_packets() {
@@ -64,6 +65,10 @@ public class RNTP {
 
 	public long get_stat_decodes() {
 		return stat_decodes;
+	}
+
+	public long get_stat_loop_iterations() {
+		return stat_loop_iterations;
 	}
 
 	public long get_stat_congestion_shrinks() {
@@ -229,6 +234,7 @@ public class RNTP {
 		long resend_deadline_nano; //0なら未設定
 		boolean started; //輻輳制御で待機中はfalse
 		boolean first_send_done; //初回送信（0x07まで）を送り切った
+		long round_sent_count; //今のラウンドで送ったブロックパケット数
 		java.util.ArrayDeque<byte[]> pacing_queue = new java.util.ArrayDeque<byte[]>();
 	}
 
@@ -663,6 +669,7 @@ public class RNTP {
 
 	//ブロックパケットを送る（輻輳制御ON時はペーシングキューへ）
 	private void enqueue_block_packet(SenderState state, byte[] packet) {
+		state.round_sent_count++;
 		if (congestion_control_enable) {
 			state.pacing_queue.add(packet);
 		} else {
@@ -725,37 +732,31 @@ public class RNTP {
 		if (congestion.inflight_limit < 32) congestion.inflight_limit++;
 		int growth = (int) Math.min(congestion.packet_window / 2, Math.max(10, delivered_packets / 30));
 		congestion.packet_window += growth;
-		if (congestion.packet_window > 20000) congestion.packet_window = 20000;
+		if (congestion.packet_window > 2000) congestion.packet_window = 2000;
 	}
 
-	//輻輳制御: 再送要求では欠損率に応じて窓を狭める
-	private void congestion_on_resend(InetSocketAddress dest, int missing_count, long total_count) {
+	//輻輳制御: 再送要求ではそのラウンドの欠損率に応じて窓を狭める
+	private void congestion_on_resend(InetSocketAddress dest, int missing_count, long round_sent_count) {
 		if (congestion_control_enable == false) return;
 		CongestionState congestion = congestion_map.get(dest);
 		if (congestion == null) return;
 		long now = System.nanoTime();
-		if (now - congestion.last_shrink_nano < 200 * 1000000L) return;
-		congestion.last_shrink_nano = now;
+		if (now - congestion.last_shrink_nano < 50 * 1000000L) return;
 
-		//届いた分は成長材料にする（0x06は部分的な到達確認でもある）
-		long delivered_estimate = total_count - missing_count;
-		if (delivered_estimate > 0) {
-			congestion.packet_window += (int) Math.min(congestion.packet_window / 8, Math.max(1, delivered_estimate / 200));
-			if (congestion.packet_window > 20000) congestion.packet_window = 20000;
-		}
-
-		double loss_ratio = total_count > 0 ? (double) missing_count / (double) total_count : 1.0;
+		double loss_ratio = round_sent_count > 0 ? (double) missing_count / (double) round_sent_count : 1.0;
+		if (loss_ratio > 1.0) loss_ratio = 1.0;
 		if (loss_ratio < 0.02) {
 			//FECと再送で吸収できる範囲なので狭めない
 			return;
-		} else if (loss_ratio < 0.1) {
+		}
+		congestion.last_shrink_nano = now;
+		stat_congestion_shrinks++;
+		if (loss_ratio < 0.1) {
 			congestion.packet_window = Math.max(50, congestion.packet_window * 85 / 100);
 			congestion.inflight_limit = Math.max(1, congestion.inflight_limit - 1);
-			stat_congestion_shrinks++;
 		} else {
 			congestion.packet_window = Math.max(50, congestion.packet_window * 6 / 10);
 			congestion.inflight_limit = Math.max(1, congestion.inflight_limit / 2);
-			stat_congestion_shrinks++;
 		}
 	}
 
@@ -1007,7 +1008,8 @@ public class RNTP {
 		stat_resend_rounds++;
 		if (state.first_send_done && count_round(state) == false) return;
 
-		congestion_on_resend(state.dest, state.pending_resend_set.size(), state.group_total * (state.k + state.m));
+		congestion_on_resend(state.dest, state.pending_resend_set.size(), state.round_sent_count);
+		state.round_sent_count = 0;
 		for (Long seq : state.pending_resend_set) {
 			enqueue_block_packet(state, build_block_packet(state, seq));
 		}

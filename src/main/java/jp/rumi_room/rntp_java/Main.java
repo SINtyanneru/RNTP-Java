@@ -104,7 +104,7 @@ public class Main {
 			Thread.sleep(1000);
 			long bytes = received_bytes.get();
 			if (bytes != last_bytes) {
-				System.out.println("received: " + received_count.get() + " messages, " + bytes + " bytes (+" + (bytes - last_bytes) + " B/s), packets: " + rntp.get_stat_received_packets() + ", decodes: " + rntp.get_stat_decodes());
+				System.out.println("received: " + received_count.get() + " messages, " + bytes + " bytes (+" + (bytes - last_bytes) + " B/s), packets: " + rntp.get_stat_received_packets() + ", decodes: " + rntp.get_stat_decodes() + ", loop: " + rntp.get_stat_loop_iterations());
 				last_bytes = bytes;
 			}
 		}
