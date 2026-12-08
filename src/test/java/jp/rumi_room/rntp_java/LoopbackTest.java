@@ -266,6 +266,81 @@ public class LoopbackTest extends TestCase {
 		}
 	}
 
+	//ボトルネック経路（容量制限キュー＋レート制限、溢れたら落とす）を模擬するリンク
+	private static class BottleneckLink {
+		final java.util.concurrent.ArrayBlockingQueue<Object[]> queue = new java.util.concurrent.ArrayBlockingQueue<Object[]>(1000);
+		final TestNode dest_node;
+		final InetSocketAddress from_address;
+		volatile boolean running = true;
+
+		BottleneckLink(TestNode dest_node, InetSocketAddress from_address) {
+			this.dest_node = dest_node;
+			this.from_address = from_address;
+			Thread thread = new Thread(new Runnable() {
+				@Override
+				public void run() {
+					while (running) {
+						try {
+							Object[] item = queue.poll(100, TimeUnit.MILLISECONDS);
+							if (item == null) continue;
+							dest_node.inject_packet((byte[]) item[0], from_address);
+							Thread.sleep(0, 50000); //約20kパケット/秒
+						} catch (InterruptedException ex) {
+							break;
+						}
+					}
+				}
+			});
+			thread.setDaemon(true);
+			thread.start();
+		}
+
+		void offer(byte[] data) {
+			queue.offer(new Object[] { data }); //満杯なら落とす
+		}
+	}
+
+	public void test_bottleneck_congestion() throws Exception {
+		node_a.set_congestion_control_enable(true);
+
+		//A->B方向だけボトルネックにする（B->Aは直通のまま）
+		final BottleneckLink link = new BottleneckLink(node_b, address_a);
+		node_a.peer = new TestNode(61999) {
+			@Override
+			void inject_packet(byte[] data, SocketAddress from) {
+				link.offer(data);
+			}
+		};
+
+		final int message_count = 20;
+		final CountDownLatch latch = new CountDownLatch(message_count);
+		final java.util.concurrent.atomic.AtomicInteger failure_count = new java.util.concurrent.atomic.AtomicInteger(0);
+		node_a.set_send_listener(new RNTP.SendListener() {
+			@Override
+			public void on_send_success(long message_id) {
+				latch.countDown();
+			}
+
+			@Override
+			public void on_send_failure(long message_id) {
+				failure_count.incrementAndGet();
+				latch.countDown();
+			}
+		});
+
+		byte[] data = new byte[100 * 1024];
+		for (int i = 0; i < data.length; i++) {
+			data[i] = (byte) (i * 13 + 1);
+		}
+		for (int i = 0; i < message_count; i++) {
+			node_a.send(address_b, data);
+		}
+
+		assertTrue(latch.await(60, TimeUnit.SECONDS));
+		assertEquals(0, failure_count.get());
+		link.running = false;
+	}
+
 	public void test_unreachable_failure() throws Exception {
 		final CountDownLatch latch = new CountDownLatch(1);
 		node_a.set_send_listener(new RNTP.SendListener() {

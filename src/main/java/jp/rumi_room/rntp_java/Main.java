@@ -121,6 +121,7 @@ public class Main {
 		final AtomicInteger failure_count = new AtomicInteger(0);
 
 		RNTP rntp = new RNTP(my_port);
+		rntp.set_congestion_control_enable(true);
 		rntp.set_send_listener(new RNTP.SendListener() {
 			@Override
 			public void on_send_success(long message_id) {

@@ -62,9 +62,8 @@ public class RNTP {
 	private int max_no_response_count = 5;
 	private int max_round_count = 10;
 	private long resend_coalesce_ms = 20;
-	//ペーシング（輻輳制御ON時）: 間隔ごとに送るパケット数の上限
-	private long pacing_interval_ms = 2;
-	private int pacing_burst_count = 20;
+	//ペーシング（輻輳制御ON時）: 1ms刻みでパケット窓の1/10ずつ送る
+	private long pacing_interval_ms = 1;
 
 	private final SecureRandom random = new SecureRandom();
 
@@ -115,8 +114,10 @@ public class RNTP {
 
 	//輻輳制御の状態（宛先ごと）
 	private static class CongestionState {
-		int inflight_limit = 4;
+		int inflight_limit = 4; //同時送信メッセージ数の上限
+		int packet_window = 100; //10msあたりに送ってよいパケット数
 		long next_pacing_nano; //次にパケットを送ってよい時刻
+		long last_shrink_nano; //最後に窓を狭めた時刻
 	}
 
 	//受信状態の取得（送信元 -> ID の2段マップ）
@@ -626,7 +627,7 @@ public class RNTP {
 		}
 	}
 
-	//ペーシング: 宛先ごとに間隔を空けて少しずつ送る
+	//ペーシング: 宛先ごとにパケット窓の分だけ間隔を空けて送る
 	private void process_pacing() {
 		if (congestion_control_enable == false) return;
 		long now = System.nanoTime();
@@ -635,20 +636,53 @@ public class RNTP {
 			CongestionState congestion = entry.getValue();
 			if (now < congestion.next_pacing_nano) continue;
 
-			int sent_count = 0;
+			int budget = Math.max(1, congestion.packet_window / 10);
 			boolean remains = false;
+			ArrayList<SenderState> sender_list = new ArrayList<SenderState>();
 			for (SenderState state : sender_map.values()) {
-				if (state.dest.equals(entry.getKey()) == false) continue;
-				while (state.pacing_queue.isEmpty() == false && sent_count < pacing_burst_count) {
-					output_packet(state.pacing_queue.poll(), state.dest);
-					sent_count++;
+				if (state.dest.equals(entry.getKey())) sender_list.add(state);
+			}
+			while (budget > 0) {
+				boolean progressed = false;
+				for (SenderState state : sender_list) {
+					if (budget <= 0) break;
+					if (state.pacing_queue.isEmpty() == false) {
+						output_packet(state.pacing_queue.poll(), state.dest);
+						budget--;
+						progressed = true;
+					}
 				}
+				if (progressed == false) break;
+			}
+			for (SenderState state : sender_list) {
 				if (state.pacing_queue.isEmpty() == false) remains = true;
 			}
 			if (remains) {
 				congestion.next_pacing_nano = now + pacing_interval_ms * 1000000L;
 			}
 		}
+	}
+
+	//輻輳制御: 順調な既読で窓を広げる
+	private void congestion_on_success(InetSocketAddress dest) {
+		if (congestion_control_enable == false) return;
+		CongestionState congestion = congestion_map.get(dest);
+		if (congestion == null) return;
+		congestion.inflight_limit++;
+		congestion.packet_window += Math.max(1, congestion.packet_window / 16);
+		if (congestion.packet_window > 10000) congestion.packet_window = 10000;
+	}
+
+	//輻輳制御: 再送要求・タイムアウトで窓を狭める（短時間の連続縮小は間引く）
+	private void congestion_on_loss(InetSocketAddress dest) {
+		if (congestion_control_enable == false) return;
+		CongestionState congestion = congestion_map.get(dest);
+		if (congestion == null) return;
+		long now = System.nanoTime();
+		if (now - congestion.last_shrink_nano < 100 * 1000000L) return;
+		congestion.last_shrink_nano = now;
+		congestion.inflight_limit = Math.max(1, congestion.inflight_limit / 2);
+		congestion.packet_window = Math.max(50, congestion.packet_window / 2);
 	}
 
 	//9バイトの単純信号（0x02/0x05/0x07）を組み立てる
@@ -682,11 +716,7 @@ public class RNTP {
 			}
 		}
 
-		//輻輳制御: 順調な既読で上限を広げる
-		if (congestion_control_enable) {
-			CongestionState congestion = congestion_map.get(state.dest);
-			if (congestion != null) congestion.inflight_limit++;
-		}
+		congestion_on_success(state.dest);
 
 		if (send_listener != null) {
 			send_listener.on_send_success(state.message_id);
@@ -698,12 +728,7 @@ public class RNTP {
 	private void fail_sender(SenderState state) {
 		sender_map.remove(state.message_id);
 
-		if (congestion_control_enable) {
-			CongestionState congestion = congestion_map.get(state.dest);
-			if (congestion != null) {
-				congestion.inflight_limit = Math.max(1, congestion.inflight_limit / 2);
-			}
-		}
+		congestion_on_loss(state.dest);
 
 		Waiter waiter;
 		synchronized (waiter_map) {
@@ -830,8 +855,11 @@ public class RNTP {
 			send_all_block(state);
 		} else {
 			//既読待ち中の0x02は0x07未達を意味するので全パケットを再送する
-			if (count_round(state) == false) return;
-			send_all_block(state);
+			//（ペーシングで未送信が残っている間は重ねない）
+			if (state.pacing_queue.isEmpty()) {
+				if (count_round(state) == false) return;
+				send_all_block(state);
+			}
 		}
 		state.retransmit_deadline_nano = System.nanoTime() + jittered_retransmit_nano();
 	}
@@ -888,6 +916,7 @@ public class RNTP {
 		if (state.pending_resend_set.isEmpty()) return;
 		if (count_round(state) == false) return;
 
+		congestion_on_loss(state.dest);
 		for (Long seq : state.pending_resend_set) {
 			enqueue_block_packet(state, build_block_packet(state, seq));
 		}
@@ -1226,6 +1255,11 @@ public class RNTP {
 			}
 
 			if (now >= state.retransmit_deadline_nano) {
+				if (state.pacing_queue.isEmpty() == false) {
+					//まだ送り切っていないので再送はせず期限を延ばす
+					state.retransmit_deadline_nano = now + jittered_retransmit_nano();
+					continue;
+				}
 				if (state.response_since_send == false) {
 					state.no_response_count++;
 					if (state.no_response_count >= max_no_response_count) {
@@ -1234,6 +1268,7 @@ public class RNTP {
 					}
 				}
 				if (count_round(state) == false) continue;
+				congestion_on_loss(state.dest);
 				send_start_packet(state);
 				state.response_since_send = false;
 				state.retransmit_deadline_nano = now + jittered_retransmit_nano();
