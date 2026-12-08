@@ -80,6 +80,8 @@ public class RNTP {
 	private long no_progress_discard_ms = 30000;
 	private long no_communication_discard_ms = 60000;
 	private long completed_retention_ms = 120000;
+	//進捗が止まったら0x06を送る間隔（0で無効。RCK-4第7.2節の範囲外の拡張）
+	private long stall_resend_request_ms = 0;
 	private long total_timeout_ms = 60000;
 	private int max_no_response_count = 5;
 	private int max_round_count = 10;
@@ -240,6 +242,7 @@ public class RNTP {
 		long last_progress_nano;
 		long resend_request_deadline_nano; //0x06再送時刻。0なら未設定
 		boolean resend_request_sent;
+		long last_stall_request_nano; //最後にスタール0x06を送った時刻
 	}
 
 	/**
@@ -277,6 +280,10 @@ public class RNTP {
 
 	public void set_congestion_control_enable(boolean enable) {
 		this.congestion_control_enable = enable;
+	}
+
+	public void set_stall_resend_request_ms(long ms) {
+		this.stall_resend_request_ms = ms;
 	}
 
 	//タイマーの設定（テスト・調整用）
@@ -409,6 +416,7 @@ public class RNTP {
 
 	//パケットを実際に送る（テストでは差し替える）
 	void output_packet(byte[] data, SocketAddress dest) {
+		stat_sent_packets++;
 		try {
 			channel.send(ByteBuffer.wrap(data), dest);
 		} catch (IOException ex) {
@@ -969,6 +977,7 @@ public class RNTP {
 	private void flush_pending_resend(SenderState state) {
 		state.resend_deadline_nano = 0;
 		if (state.pending_resend_set.isEmpty()) return;
+		stat_resend_rounds++;
 		if (count_round(state) == false) return;
 
 		congestion_on_resend(state.dest, state.pending_resend_set.size(), state.group_total * (state.k + state.m));
@@ -1151,6 +1160,7 @@ public class RNTP {
 			index_array[i] = row_index_list.get(i);
 			parity_array[i] = row_is_parity_list.get(i);
 		}
+		stat_decodes++;
 		byte[][] decoded = ReedSolomon.decode(row_block_list.toArray(new byte[0][]), index_array, parity_array, k, m, 64);
 		if (decoded == null) return false;
 
@@ -1265,6 +1275,9 @@ public class RNTP {
 			}
 			if (state.end_received == false) {
 				nearest = Math.min(nearest, state.last_activity_nano + end_loss_ms * 1000000L);
+				if (stall_resend_request_ms > 0) {
+					nearest = Math.min(nearest, state.last_progress_nano + stall_resend_request_ms * 1000000L);
+				}
 			}
 			if (state.resend_request_sent) {
 				nearest = Math.min(nearest, state.last_progress_nano + no_progress_discard_ms * 1000000L);
@@ -1361,6 +1374,15 @@ public class RNTP {
 					continue;
 				}
 				state.grace_deadline_nano = now;
+			}
+
+			//進捗が止まったら不足分を0x06で要求する（拡張。0x07欠落時の5秒待ちと全再送を避ける）
+			if (stall_resend_request_ms > 0 && state.end_received == false
+					&& now - state.last_progress_nano >= stall_resend_request_ms * 1000000L
+					&& now - state.last_stall_request_nano >= stall_resend_request_ms * 1000000L) {
+				state.last_stall_request_nano = now;
+				send_missing_request(state);
+				if (get_receiver(state.from, state.message_id) != state) continue;
 			}
 
 			//並び替え猶予後の欠け判定

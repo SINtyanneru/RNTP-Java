@@ -88,6 +88,7 @@ public class Main {
 		final AtomicInteger received_count = new AtomicInteger(0);
 
 		RNTP rntp = new RNTP(port);
+		rntp.set_stall_resend_request_ms(300);
 		rntp.set_message_listener(new RNTP.MessageListener() {
 			@Override
 			public void on_message(RNTPMessage message) {

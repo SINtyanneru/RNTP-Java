@@ -341,6 +341,38 @@ public class LoopbackTest extends TestCase {
 		link.running = false;
 	}
 
+	public void test_stall_recovery() throws Exception {
+		node_b.set_stall_resend_request_ms(50);
+
+		final CountDownLatch latch = new CountDownLatch(1);
+		final RNTPMessage[] received = new RNTPMessage[1];
+		node_b.set_message_listener(new RNTP.MessageListener() {
+			@Override
+			public void on_message(RNTPMessage message) {
+				received[0] = message;
+				latch.countDown();
+			}
+		});
+
+		//0x07を全部落とし、先頭グループのブロックを5個落とす（パリティだけでは復元できない）
+		node_a.drop_type_set.add(0x07);
+		node_a.drop_block_count = 5;
+
+		byte[] data = new byte[100 * 1024];
+		for (int i = 0; i < data.length; i++) {
+			data[i] = (byte) (i * 7 + 3);
+		}
+
+		node_a.send(address_b, data);
+
+		assertTrue(latch.await(5, TimeUnit.SECONDS));
+		assertTrue(Arrays.equals(data, received[0].get_data()));
+		//全再送ではなく0x06の不足分再送で回復していること
+		assertTrue(node_a.get_stat_resend_rounds() >= 1);
+		long seq_total = ((100 * 1024 + 63) / 64 + 9) / 10 * 13;
+		assertTrue(node_a.get_stat_sent_packets() < seq_total * 2);
+	}
+
 	public void test_unreachable_failure() throws Exception {
 		final CountDownLatch latch = new CountDownLatch(1);
 		node_a.set_send_listener(new RNTP.SendListener() {
