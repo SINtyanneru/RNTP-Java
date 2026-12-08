@@ -448,7 +448,11 @@ public class RNTP {
 	void output_packet(byte[] data, SocketAddress dest) {
 		stat_sent_packets++;
 		try {
-			channel.send(ByteBuffer.wrap(data), dest);
+			//送信バッファが満杯で0が返ったら少し待って再試行する（取りこぼし防止）
+			for (int attempt = 0; attempt < 20; attempt++) {
+				if (channel.send(ByteBuffer.wrap(data), dest) > 0) return;
+				java.util.concurrent.locks.LockSupport.parkNanos(50000);
+			}
 		} catch (IOException ex) {
 			ex.printStackTrace();
 			System.err.println("[ RNTP ] send() Error!");
@@ -715,7 +719,7 @@ public class RNTP {
 				long now = System.nanoTime();
 				if (congestion.last_pacing_nano == 0) congestion.last_pacing_nano = now;
 				double refill = (double) congestion.packet_window * (now - congestion.last_pacing_nano) / 10000000.0;
-				congestion.pacing_tokens = Math.min(Math.max(5, congestion.packet_window / 50), congestion.pacing_tokens + refill);
+				congestion.pacing_tokens = Math.min(Math.max(4, congestion.packet_window / 100), congestion.pacing_tokens + refill);
 				congestion.last_pacing_nano = now;
 
 				int budget = (int) congestion.pacing_tokens;
