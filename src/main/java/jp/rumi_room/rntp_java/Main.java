@@ -15,8 +15,9 @@ public class Main {
 				@Override
 				public void on_message(RNTPMessage message) {
 					String text = new String(message.get_data(), StandardCharsets.UTF_8);
-					System.out.println("recv from " + message.get_from() + ": " + text);
-					message.reply(("reply: " + text).getBytes(StandardCharsets.UTF_8));
+					System.out.println("[SERVER] <- [" + message.get_from() + "]: " + text);
+
+					message.reply(("pong [" + text + "]").getBytes(StandardCharsets.UTF_8));
 				}
 			});
 			rntp.start();
