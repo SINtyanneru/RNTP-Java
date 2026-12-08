@@ -708,7 +708,7 @@ public class RNTP {
 		CongestionState congestion = congestion_map.get(dest);
 		if (congestion == null) return;
 		if (congestion.inflight_limit < 32) congestion.inflight_limit++;
-		int growth = (int) Math.min(congestion.packet_window / 2, Math.max(10, delivered_packets / 50));
+		int growth = (int) Math.min(congestion.packet_window / 2, Math.max(10, delivered_packets / 30));
 		congestion.packet_window += growth;
 		if (congestion.packet_window > 20000) congestion.packet_window = 20000;
 	}
@@ -722,15 +722,22 @@ public class RNTP {
 		if (now - congestion.last_shrink_nano < 200 * 1000000L) return;
 		congestion.last_shrink_nano = now;
 
+		//届いた分は成長材料にする（0x06は部分的な到達確認でもある）
+		long delivered_estimate = total_count - missing_count;
+		if (delivered_estimate > 0) {
+			congestion.packet_window += (int) Math.min(congestion.packet_window / 8, Math.max(1, delivered_estimate / 200));
+			if (congestion.packet_window > 20000) congestion.packet_window = 20000;
+		}
+
 		double loss_ratio = total_count > 0 ? (double) missing_count / (double) total_count : 1.0;
 		if (loss_ratio < 0.02) {
 			//FECと再送で吸収できる範囲なので狭めない
 			return;
 		} else if (loss_ratio < 0.1) {
-			congestion.packet_window = Math.max(50, congestion.packet_window * 8 / 10);
+			congestion.packet_window = Math.max(50, congestion.packet_window * 85 / 100);
 			congestion.inflight_limit = Math.max(1, congestion.inflight_limit - 1);
 		} else {
-			congestion.packet_window = Math.max(50, congestion.packet_window / 2);
+			congestion.packet_window = Math.max(50, congestion.packet_window * 6 / 10);
 			congestion.inflight_limit = Math.max(1, congestion.inflight_limit / 2);
 		}
 	}

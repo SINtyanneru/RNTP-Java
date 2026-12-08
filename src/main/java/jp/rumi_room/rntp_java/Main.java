@@ -88,7 +88,7 @@ public class Main {
 		final AtomicInteger received_count = new AtomicInteger(0);
 
 		RNTP rntp = new RNTP(port);
-		rntp.set_stall_resend_request_ms(300);
+		rntp.set_stall_resend_request_ms(100);
 		rntp.set_message_listener(new RNTP.MessageListener() {
 			@Override
 			public void on_message(RNTPMessage message) {
@@ -128,7 +128,7 @@ public class Main {
 
 		final CountDownLatch latch = new CountDownLatch(message_count);
 		final AtomicInteger failure_count = new AtomicInteger(0);
-		final java.util.concurrent.Semaphore concurrency_semaphore = new java.util.concurrent.Semaphore(16);
+		final java.util.concurrent.Semaphore concurrency_semaphore = new java.util.concurrent.Semaphore(32);
 
 		RNTP rntp = new RNTP(my_port);
 		rntp.set_congestion_control_enable(congestion);
