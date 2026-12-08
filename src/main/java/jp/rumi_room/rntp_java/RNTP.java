@@ -780,7 +780,7 @@ public class RNTP {
 
 		//窓はレートの25%増しを狙う（探りを入れる）。1回で動かす幅は0.8〜2倍まで
 		int target = (int) (rate_pps * 0.0125);
-		int low = congestion.packet_window * 8 / 10;
+		int low = congestion.packet_window * 9 / 10;
 		int high = congestion.packet_window * 2;
 		if (target < low) target = low;
 		if (target > high) target = high;
@@ -795,6 +795,7 @@ public class RNTP {
 		CongestionState congestion = congestion_map.get(state.dest);
 		if (congestion == null) return;
 		if (congestion.inflight_limit < 48) congestion.inflight_limit++;
+		congestion.packet_window = Math.min(4000, congestion.packet_window + Math.max(5, congestion.packet_window / 20));
 		long delivered_total = state.group_total * (state.k + state.m);
 		congestion_rate_sample(congestion, delivered_total - state.last_delivered_total);
 		state.last_delivered_total = delivered_total;
@@ -817,6 +818,9 @@ public class RNTP {
 		if (round_sent_count >= 100) {
 			double loss_ratio = (double) missing_count / (double) round_sent_count;
 			if (loss_ratio > 1.0) loss_ratio = 1.0;
+			if (loss_ratio < 0.02) {
+				congestion.packet_window = Math.min(4000, congestion.packet_window + Math.max(5, congestion.packet_window / 20));
+			}
 			long now = System.nanoTime();
 			if (loss_ratio > 0.15 && now - congestion.last_shrink_nano >= 500 * 1000000L) {
 				congestion.last_shrink_nano = now;
