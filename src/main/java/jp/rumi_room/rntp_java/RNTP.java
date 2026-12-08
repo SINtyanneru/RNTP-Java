@@ -100,8 +100,8 @@ public class RNTP {
 	private long no_progress_discard_ms = 30000;
 	private long no_communication_discard_ms = 60000;
 	private long completed_retention_ms = 120000;
-	//進捗が止まったら0x06を送る間隔（0で無効。RCK-4第7.2節の範囲外の拡張）
-	private long stall_resend_request_ms = 0;
+	//無進展時の欠け報告（スタール）の間隔（RCK-4 1.1.0第6章項目5。0で無効）
+	private long stall_resend_request_ms = 1000;
 	private long total_timeout_ms = 60000;
 	private int max_no_response_count = 5;
 	private int max_round_count = 10;
@@ -1483,7 +1483,7 @@ public class RNTP {
 				state.grace_deadline_nano = now;
 			}
 
-			//進捗が止まったら不足分を0x06で要求する（拡張。0x07欠落時の5秒待ちと全再送を避ける）
+			//無進展時の欠け報告（スタール。RCK-4 1.1.0第6章項目5）
 			if (stall_resend_request_ms > 0 && state.end_received == false
 					&& now - state.last_progress_nano >= stall_resend_request_ms * 1000000L
 					&& now - state.last_stall_request_nano >= stall_resend_request_ms * 1000000L) {
