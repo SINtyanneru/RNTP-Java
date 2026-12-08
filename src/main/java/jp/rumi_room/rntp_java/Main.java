@@ -34,6 +34,8 @@ public class Main {
 			run_bench_tcp_server(Integer.parseInt(args[1]));
 		} else if (args.length >= 4 && args[0].equals("bench-tcp-client")) {
 			run_bench_tcp_client(args);
+		} else if (args.length >= 1 && args[0].equals("sim-bench")) {
+			SimBench.run(args);
 		} else if (args.length >= 5 && args[0].equals("loss-proxy")) {
 			run_loss_proxy(args);
 		} else {
@@ -45,6 +47,7 @@ public class Main {
 			System.out.println("  bench-tcp-server <port>");
 			System.out.println("  bench-tcp-client <host> <port> <message_count> [message_size_kib]");
 			System.out.println("  loss-proxy <listen_port> <dest_host> <dest_port> <loss_percent>");
+			System.out.println("  sim-bench [message_count] [mbit] [queue] [nocongestion]");
 		}
 	}
 
@@ -88,7 +91,7 @@ public class Main {
 		final AtomicInteger received_count = new AtomicInteger(0);
 
 		RNTP rntp = new RNTP(port);
-		rntp.set_stall_resend_request_ms(100);
+		rntp.set_stall_resend_request_ms(1000);
 		rntp.set_message_listener(new RNTP.MessageListener() {
 			@Override
 			public void on_message(RNTPMessage message) {
@@ -128,7 +131,7 @@ public class Main {
 
 		final CountDownLatch latch = new CountDownLatch(message_count);
 		final AtomicInteger failure_count = new AtomicInteger(0);
-		final java.util.concurrent.Semaphore concurrency_semaphore = new java.util.concurrent.Semaphore(32);
+		final java.util.concurrent.Semaphore concurrency_semaphore = new java.util.concurrent.Semaphore(48);
 
 		RNTP rntp = new RNTP(my_port);
 		rntp.set_congestion_control_enable(congestion);

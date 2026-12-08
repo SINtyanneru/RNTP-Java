@@ -49,6 +49,7 @@ public class RNTP {
 	private long stat_resend_rounds;
 	private long stat_decodes;
 	private long stat_loop_iterations;
+	private boolean pacing_remains; //ペーシング待ちが残っている（次のループで即座に続ける）
 	private long stat_congestion_shrinks;
 
 	public long get_stat_sent_packets() {
@@ -236,6 +237,7 @@ public class RNTP {
 		boolean first_send_done; //初回送信（0x07まで）を送り切った
 		long round_sent_count; //今のラウンドで送ったブロックパケット数
 		java.util.ArrayDeque<byte[]> pacing_queue = new java.util.ArrayDeque<byte[]>();
+		java.util.HashSet<Long> queued_seq_set = new java.util.HashSet<Long>(); //ペーシングキューに入っているseq（重複再送の防止）
 	}
 
 	//受信側の状態
@@ -671,56 +673,87 @@ public class RNTP {
 	private void enqueue_block_packet(SenderState state, byte[] packet) {
 		state.round_sent_count++;
 		if (congestion_control_enable) {
+			if (packet.length == 77) {
+				long seq = ((long) (packet[9] & 0xFF) << 24) | ((long) (packet[10] & 0xFF) << 16) | ((long) (packet[11] & 0xFF) << 8) | (packet[12] & 0xFF);
+				state.queued_seq_set.add(seq);
+			}
 			state.pacing_queue.add(packet);
 		} else {
 			output_packet(packet, state.dest);
 		}
 	}
 
-	//ペーシング: 宛先ごとにパケット窓の分だけ間隔を空けて送る
+	//ペーシング: 宛先ごとにパケット窓のレートで滑らかに送る（1回の呼び出しで最大4ms分）
 	private void process_pacing() {
+		pacing_remains = false;
 		if (congestion_control_enable == false) return;
-		long now = System.nanoTime();
+		long slice_deadline = System.nanoTime() + 4 * 1000000L;
 
 		for (java.util.Map.Entry<SocketAddress, CongestionState> entry : congestion_map.entrySet()) {
 			CongestionState congestion = entry.getValue();
-			if (now < congestion.next_pacing_nano) continue;
 
-			//トークンバケット: 経過時間に応じて窓の割合で補充する（上限は窓1つ分）
-			if (congestion.last_pacing_nano == 0) congestion.last_pacing_nano = now;
-			double refill = (double) congestion.packet_window * (now - congestion.last_pacing_nano) / 10000000.0;
-			congestion.pacing_tokens = Math.min(Math.max(5, congestion.packet_window / 20), congestion.pacing_tokens + refill);
-			congestion.last_pacing_nano = now;
-			int budget = (int) congestion.pacing_tokens;
-			int budget_start = budget;
-			boolean remains = false;
 			ArrayList<SenderState> sender_list = new ArrayList<SenderState>();
 			for (SenderState state : sender_map.values()) {
 				if (state.dest.equals(entry.getKey())) sender_list.add(state);
 			}
-			while (budget > 0) {
-				boolean progressed = false;
+			boolean remains = false;
+			for (SenderState state : sender_list) {
+				if (state.pacing_queue.isEmpty() == false) remains = true;
+			}
+			if (remains == false) {
 				for (SenderState state : sender_list) {
-					if (budget <= 0) break;
+					if (state.waiting_ready == false) state.first_send_done = true;
+				}
+				continue;
+			}
+
+			//トークンバケット: 経過時間に応じて窓のレートで補充する（上限は窓1つ分）
+			while (true) {
+				long now = System.nanoTime();
+				if (congestion.last_pacing_nano == 0) congestion.last_pacing_nano = now;
+				double refill = (double) congestion.packet_window * (now - congestion.last_pacing_nano) / 10000000.0;
+				congestion.pacing_tokens = Math.min(Math.max(5, congestion.packet_window / 50), congestion.pacing_tokens + refill);
+				congestion.last_pacing_nano = now;
+
+				int budget = (int) congestion.pacing_tokens;
+				int budget_start = budget;
+				while (budget > 0) {
+					boolean progressed = false;
+					for (SenderState state : sender_list) {
+						if (budget <= 0) break;
+						if (state.pacing_queue.isEmpty() == false) {
+							byte[] packet = state.pacing_queue.poll();
+							if (packet.length == 77) {
+								long seq = ((long) (packet[9] & 0xFF) << 24) | ((long) (packet[10] & 0xFF) << 16) | ((long) (packet[11] & 0xFF) << 8) | (packet[12] & 0xFF);
+								state.queued_seq_set.remove(seq);
+							}
+							output_packet(packet, state.dest);
+							budget--;
+							progressed = true;
+						}
+					}
+					if (progressed == false) break;
+				}
+				congestion.pacing_tokens -= (budget_start - budget);
+
+				remains = false;
+				for (SenderState state : sender_list) {
 					if (state.pacing_queue.isEmpty() == false) {
-						output_packet(state.pacing_queue.poll(), state.dest);
-						budget--;
-						progressed = true;
+						remains = true;
+					} else if (state.waiting_ready == false) {
+						state.first_send_done = true;
 					}
 				}
-				if (progressed == false) break;
+				if (remains == false) break;
+
+				now = System.nanoTime();
+				if (now >= slice_deadline) break;
+				//次のトークンまで待つ（パケット間隔分）
+				long ns_per_packet = 10000000L / Math.max(1, congestion.packet_window);
+				long park_ns = Math.min(ns_per_packet, slice_deadline - now);
+				if (park_ns > 0) java.util.concurrent.locks.LockSupport.parkNanos(park_ns);
 			}
-			congestion.pacing_tokens -= (budget_start - budget);
-			for (SenderState state : sender_list) {
-				if (state.pacing_queue.isEmpty() == false) {
-					remains = true;
-				} else if (state.waiting_ready == false) {
-					state.first_send_done = true;
-				}
-			}
-			if (remains) {
-				congestion.next_pacing_nano = now + pacing_interval_ms * 1000000L;
-			}
+			if (remains) pacing_remains = true;
 		}
 	}
 
@@ -729,10 +762,10 @@ public class RNTP {
 		if (congestion_control_enable == false) return;
 		CongestionState congestion = congestion_map.get(dest);
 		if (congestion == null) return;
-		if (congestion.inflight_limit < 32) congestion.inflight_limit++;
-		int growth = (int) Math.min(congestion.packet_window / 4, Math.max(5, delivered_packets / 100));
+		if (congestion.inflight_limit < 48) congestion.inflight_limit++;
+		int growth = (int) Math.min(congestion.packet_window / 4, Math.max(5, delivered_packets / 150));
 		congestion.packet_window += growth;
-		if (congestion.packet_window > 2000) congestion.packet_window = 2000;
+		if (congestion.packet_window > 4000) congestion.packet_window = 4000;
 	}
 
 	//輻輳制御: 再送要求ではそのラウンドの欠損率に応じて窓を狭める
@@ -743,7 +776,9 @@ public class RNTP {
 		long now = System.nanoTime();
 		if (now - congestion.last_shrink_nano < 50 * 1000000L) return;
 
-		double loss_ratio = round_sent_count > 0 ? (double) missing_count / (double) round_sent_count : 1.0;
+		//小さい再送ラウンドの欠損率はノイズが大きいので窓の判断に使わない
+		if (round_sent_count < 100) return;
+		double loss_ratio = (double) missing_count / (double) round_sent_count;
 		if (loss_ratio > 1.0) loss_ratio = 1.0;
 		if (loss_ratio < 0.02) {
 			//FECと再送で吸収できる範囲なので狭めない
@@ -752,7 +787,7 @@ public class RNTP {
 		congestion.last_shrink_nano = now;
 		stat_congestion_shrinks++;
 		if (loss_ratio < 0.1) {
-			congestion.packet_window = Math.max(50, congestion.packet_window * 8 / 10);
+			congestion.packet_window = Math.max(50, congestion.packet_window * 7 / 10);
 			congestion.inflight_limit = Math.max(1, congestion.inflight_limit - 1);
 		} else {
 			congestion.packet_window = Math.max(50, congestion.packet_window / 2);
@@ -1008,6 +1043,12 @@ public class RNTP {
 		stat_resend_rounds++;
 		if (state.first_send_done && count_round(state) == false) return;
 
+		//既に送信キューにある分は再送しない（スタール0x06の重複要求対策）
+		state.pending_resend_set.removeAll(state.queued_seq_set);
+		if (state.pending_resend_set.isEmpty()) {
+			state.round_sent_count = 0;
+			return;
+		}
 		congestion_on_resend(state.dest, state.pending_resend_set.size(), state.round_sent_count);
 		state.round_sent_count = 0;
 		for (Long seq : state.pending_resend_set) {
@@ -1454,7 +1495,7 @@ public class RNTP {
 		while (loop_worker_enable) {
 			stat_loop_iterations++;
 			long nearest_deadline = nearest_deadline_nano();
-			long wait_ms = next_timer_wait_ms(nearest_deadline);
+			long wait_ms = pacing_remains ? 0 : next_timer_wait_ms(nearest_deadline);
 			try {
 				if (wait_ms < 0) {
 					selector.select(0);
@@ -1477,6 +1518,7 @@ public class RNTP {
 			process_pacing();
 
 			//受信があれば読んで振り分ける（読めるだけ全部読む）
+			try {
 			for (SelectionKey key : selector.selectedKeys()) {
 				if (key.isReadable() == false) continue;
 
@@ -1497,6 +1539,9 @@ public class RNTP {
 				}
 			}
 			selector.selectedKeys().clear();
+			} catch (java.nio.channels.ClosedSelectorException ex) {
+				break;
+			}
 
 			//期限が来たタイマーを処理する
 			process_timers();
