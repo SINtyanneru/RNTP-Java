@@ -1,7 +1,12 @@
 package jp.rumi_room.rntp_java;
 
+import java.util.HashMap;
+
 //Reed-Solomon符号（系統符号、Cauchy行列）。RCK-4第4.1節。
 class ReedSolomon {
+	//逆行列キャッシュ（行の組み合わせパターン -> 逆行列）
+	private static final HashMap<String, int[][]> inverse_cache = new HashMap<String, int[][]>();
+
 	//Cauchy行列の要素 C[r][i] = 1 / (r XOR (m+i))
 	static int cauchy(int r, int i, int m) {
 		return GF256.inv(r ^ (m + i));
@@ -11,11 +16,14 @@ class ReedSolomon {
 	static byte[][] encode(byte[][] data_block_list, int k, int m, int block_size) {
 		byte[][] parity_block_list = new byte[m][block_size];
 		for (int r = 0; r < m; r++) {
+			byte[] parity = parity_block_list[r];
 			for (int i = 0; i < k; i++) {
 				int coef = cauchy(r, i, m);
 				if (coef == 0) continue;
+				byte[] table = GF256.mul_table(coef);
+				byte[] data = data_block_list[i];
 				for (int j = 0; j < block_size; j++) {
-					parity_block_list[r][j] ^= (byte) GF256.mul(coef, data_block_list[i][j] & 0xFF);
+					parity[j] ^= table[data[j] & 0xFF];
 				}
 			}
 		}
@@ -26,6 +34,37 @@ class ReedSolomon {
 	//row_is_parity_listがtrueの行はパリティ行で、row_index_listはr。falseはデータ行でi。
 	//戻り値は復元したk個のデータブロック。復元できない場合はnull。
 	static byte[][] decode(byte[][] row_block_list, int[] row_index_list, boolean[] row_is_parity_list, int k, int m, int block_size) {
+		int[][] inverse = inverse_for(row_index_list, row_is_parity_list, k, m);
+		if (inverse == null) return null;
+
+		byte[][] data_block_list = new byte[k][block_size];
+		for (int i = 0; i < k; i++) {
+			byte[] data = data_block_list[i];
+			for (int row = 0; row < k; row++) {
+				int coef = inverse[i][row];
+				if (coef == 0) continue;
+				byte[] table = GF256.mul_table(coef);
+				byte[] block = row_block_list[row];
+				for (int j = 0; j < block_size; j++) {
+					data[j] ^= table[block[j] & 0xFF];
+				}
+			}
+		}
+		return data_block_list;
+	}
+
+	//行の組み合わせに対応する逆行列（キャッシュ付き）
+	private static int[][] inverse_for(int[] row_index_list, boolean[] row_is_parity_list, int k, int m) {
+		StringBuilder key_builder = new StringBuilder();
+		key_builder.append(k).append('/').append(m).append(':');
+		for (int row = 0; row < k; row++) {
+			key_builder.append(row_is_parity_list[row] ? 'p' : 'd').append(row_index_list[row]).append(',');
+		}
+		String key = key_builder.toString();
+
+		int[][] inverse = inverse_cache.get(key);
+		if (inverse != null) return inverse;
+
 		//k×k行列を作る
 		int[][] matrix = new int[k][k];
 		for (int row = 0; row < k; row++) {
@@ -38,21 +77,14 @@ class ReedSolomon {
 			}
 		}
 
-		//逆行列をGauss-Jordan法で求める
-		int[][] inverse = invert(matrix, k);
+		inverse = invert(matrix, k);
 		if (inverse == null) return null;
 
-		byte[][] data_block_list = new byte[k][block_size];
-		for (int i = 0; i < k; i++) {
-			for (int row = 0; row < k; row++) {
-				int coef = inverse[i][row];
-				if (coef == 0) continue;
-				for (int j = 0; j < block_size; j++) {
-					data_block_list[i][j] ^= (byte) GF256.mul(coef, row_block_list[row][j] & 0xFF);
-				}
-			}
+		if (inverse_cache.size() >= 1024) {
+			inverse_cache.clear();
 		}
-		return data_block_list;
+		inverse_cache.put(key, inverse);
+		return inverse;
 	}
 
 	private static int[][] invert(int[][] matrix, int n) {

@@ -4,6 +4,7 @@ package jp.rumi_room.rntp_java;
 class GF256 {
 	private static final int[] EXP = new int[512];
 	private static final int[] LOG = new int[256];
+	private static final byte[][] MUL_TABLE = new byte[256][256];
 
 	static {
 		int x = 1;
@@ -16,11 +17,25 @@ class GF256 {
 		for (int i = 255; i < 512; i++) {
 			EXP[i] = EXP[i - 255];
 		}
+		for (int a = 0; a < 256; a++) {
+			for (int b = 0; b < 256; b++) {
+				MUL_TABLE[a][b] = (byte) mul_slow(a, b);
+			}
+		}
+	}
+
+	private static int mul_slow(int a, int b) {
+		if (a == 0 || b == 0) return 0;
+		return EXP[LOG[a] + LOG[b]];
 	}
 
 	static int mul(int a, int b) {
-		if (a == 0 || b == 0) return 0;
-		return EXP[LOG[a] + LOG[b]];
+		return MUL_TABLE[a][b] & 0xFF;
+	}
+
+	//係数aの乗算表（符号化・復号の内側ループ用）
+	static byte[] mul_table(int a) {
+		return MUL_TABLE[a];
 	}
 
 	static int div(int a, int b) {

@@ -73,8 +73,8 @@ public class RNTP {
 
 	//送信中・受信中・完了保持の状態（イベントループスレッドだけが触る）
 	private final HashMap<Long, SenderState> sender_map = new HashMap<Long, SenderState>();
-	private final HashMap<ReceiverKey, ReceiverState> receiver_map = new HashMap<ReceiverKey, ReceiverState>();
-	private final HashMap<ReceiverKey, Long> completed_map = new HashMap<ReceiverKey, Long>();
+	private final HashMap<SocketAddress, HashMap<Long, ReceiverState>> receiver_map = new HashMap<SocketAddress, HashMap<Long, ReceiverState>>();
+	private final HashMap<SocketAddress, HashMap<Long, Long>> completed_map = new HashMap<SocketAddress, HashMap<Long, Long>>();
 	private final HashMap<SocketAddress, AdaptiveState> adaptive_map = new HashMap<SocketAddress, AdaptiveState>();
 	private final HashMap<SocketAddress, CongestionState> congestion_map = new HashMap<SocketAddress, CongestionState>();
 
@@ -119,27 +119,50 @@ public class RNTP {
 		long next_pacing_nano; //次にパケットを送ってよい時刻
 	}
 
-	//受信側のキー（送信元アドレス、メッセージID）
-	private static class ReceiverKey {
-		final SocketAddress from;
-		final long message_id;
+	//受信状態の取得（送信元 -> ID の2段マップ）
+	private ReceiverState get_receiver(SocketAddress from, long message_id) {
+		HashMap<Long, ReceiverState> per_source_map = receiver_map.get(from);
+		if (per_source_map == null) return null;
+		return per_source_map.get(message_id);
+	}
 
-		ReceiverKey(SocketAddress from, long message_id) {
-			this.from = from;
-			this.message_id = message_id;
+	private void put_receiver(ReceiverState state) {
+		HashMap<Long, ReceiverState> per_source_map = receiver_map.get(state.from);
+		if (per_source_map == null) {
+			per_source_map = new HashMap<Long, ReceiverState>();
+			receiver_map.put(state.from, per_source_map);
 		}
+		per_source_map.put(state.message_id, state);
+	}
 
-		@Override
-		public boolean equals(Object other) {
-			if (other instanceof ReceiverKey == false) return false;
-			ReceiverKey key = (ReceiverKey) other;
-			return message_id == key.message_id && from.equals(key.from);
+	private void remove_receiver(SocketAddress from, long message_id) {
+		HashMap<Long, ReceiverState> per_source_map = receiver_map.get(from);
+		if (per_source_map == null) return;
+		per_source_map.remove(message_id);
+		if (per_source_map.isEmpty()) {
+			receiver_map.remove(from);
 		}
+	}
 
-		@Override
-		public int hashCode() {
-			return from.hashCode() * 31 + Long.hashCode(message_id);
+	private int count_receiver(SocketAddress from) {
+		HashMap<Long, ReceiverState> per_source_map = receiver_map.get(from);
+		if (per_source_map == null) return 0;
+		return per_source_map.size();
+	}
+
+	private boolean is_completed(SocketAddress from, long message_id) {
+		HashMap<Long, Long> per_source_map = completed_map.get(from);
+		if (per_source_map == null) return false;
+		return per_source_map.containsKey(message_id);
+	}
+
+	private void put_completed(SocketAddress from, long message_id, long expiry_nano) {
+		HashMap<Long, Long> per_source_map = completed_map.get(from);
+		if (per_source_map == null) {
+			per_source_map = new HashMap<Long, Long>();
+			completed_map.put(from, per_source_map);
 		}
+		per_source_map.put(message_id, expiry_nano);
 	}
 
 	//送信側の状態
@@ -257,6 +280,7 @@ public class RNTP {
 
 		selector = Selector.open();
 		channel.register(selector, SelectionKey.OP_READ);
+		System.out.println("[ RNTP ] SO_RCVBUF=" + channel.getOption(java.net.StandardSocketOptions.SO_RCVBUF) + " SO_SNDBUF=" + channel.getOption(java.net.StandardSocketOptions.SO_SNDBUF));
 
 		//イベントループ（受信・送信要求・タイマーを1スレッドで回す）
 		loop_worker = new Thread(new Runnable() {
@@ -883,14 +907,12 @@ public class RNTP {
 		int k_count = received_data[26] & 0xFF;
 		int m_count = received_data[27] & 0xFF;
 
-		ReceiverKey key = new ReceiverKey(from, message_id);
-
 		//重複0x01への3分岐応答
-		if (completed_map.containsKey(key)) {
+		if (is_completed(from, message_id)) {
 			send_simple_packet(0x05, message_id, from);
 			return;
 		}
-		ReceiverState existing = receiver_map.get(key);
+		ReceiverState existing = get_receiver(from, message_id);
 		if (existing != null) {
 			if (existing.size != size || existing.k != k_count || existing.m != m_count) {
 				//サイズ/k/mの異なる0x01は先のものを保持して無視する
@@ -917,11 +939,7 @@ public class RNTP {
 		if (group_total * (k_count + m_count) > 4294967296L) return;
 
 		//送信元ごとの同時進行中メッセージ数の上限
-		int inflight_count = 0;
-		for (ReceiverState state : receiver_map.values()) {
-			if (state.from.equals(from)) inflight_count++;
-		}
-		if (inflight_count >= max_inflight_per_source) return;
+		if (count_receiver(from) >= max_inflight_per_source) return;
 
 		ReceiverState state = new ReceiverState();
 		state.from = from;
@@ -939,7 +957,7 @@ public class RNTP {
 		state.last_activity_nano = System.nanoTime();
 		state.last_progress_nano = state.last_activity_nano;
 
-		receiver_map.put(key, state);
+		put_receiver(state);
 		send_simple_packet(0x02, message_id, from);
 	}
 
@@ -949,8 +967,7 @@ public class RNTP {
 		long message_id = get_long_be(received_data, 1);
 		long seq = get_uint_be(received_data, 9);
 
-		ReceiverKey key = new ReceiverKey(from, message_id);
-		ReceiverState state = receiver_map.get(key);
+		ReceiverState state = get_receiver(from, message_id);
 		if (state == null) return;
 
 		int k = state.k;
@@ -1061,8 +1078,7 @@ public class RNTP {
 
 	//受信側: 0x07受信
 	private void process_end_packet(long message_id, SocketAddress from) {
-		ReceiverKey key = new ReceiverKey(from, message_id);
-		ReceiverState state = receiver_map.get(key);
+		ReceiverState state = get_receiver(from, message_id);
 		if (state == null) return;
 
 		state.last_activity_nano = System.nanoTime();
@@ -1109,9 +1125,8 @@ public class RNTP {
 
 	//受信完了: 組み立てて0x05を送り、利用側へ渡す
 	private void complete_receiver(ReceiverState state) {
-		ReceiverKey key = new ReceiverKey(state.from, state.message_id);
-		receiver_map.remove(key);
-		completed_map.put(key, System.nanoTime() + completed_retention_ms * 1000000L);
+		remove_receiver(state.from, state.message_id);
+		put_completed(state.from, state.message_id, System.nanoTime() + completed_retention_ms * 1000000L);
 
 		byte[] data = new byte[(int) state.size];
 		for (int g = 0; g < state.group_total; g++) {
@@ -1157,7 +1172,8 @@ public class RNTP {
 				nearest = Math.min(nearest, state.resend_deadline_nano);
 			}
 		}
-		for (ReceiverState state : receiver_map.values()) {
+		for (HashMap<Long, ReceiverState> per_source_map : receiver_map.values()) {
+		for (ReceiverState state : per_source_map.values()) {
 			if (state.grace_deadline_nano != 0) {
 				nearest = Math.min(nearest, state.grace_deadline_nano);
 			}
@@ -1172,8 +1188,11 @@ public class RNTP {
 			}
 			nearest = Math.min(nearest, state.last_activity_nano + no_communication_discard_ms * 1000000L);
 		}
-		for (Long expiry : completed_map.values()) {
-			nearest = Math.min(nearest, expiry);
+		}
+		for (HashMap<Long, Long> per_source_map : completed_map.values()) {
+			for (Long expiry : per_source_map.values()) {
+				nearest = Math.min(nearest, expiry);
+			}
 		}
 		if (congestion_control_enable) {
 			for (java.util.Map.Entry<SocketAddress, CongestionState> entry : congestion_map.entrySet()) {
@@ -1222,19 +1241,22 @@ public class RNTP {
 		}
 
 		//受信側
-		for (ReceiverState state : new ArrayList<ReceiverState>(receiver_map.values())) {
-			ReceiverKey key = new ReceiverKey(state.from, state.message_id);
-			if (receiver_map.containsKey(key) == false) continue;
+		ArrayList<ReceiverState> receiver_state_list = new ArrayList<ReceiverState>();
+		for (HashMap<Long, ReceiverState> per_source_map : receiver_map.values()) {
+			receiver_state_list.addAll(per_source_map.values());
+		}
+		for (ReceiverState state : receiver_state_list) {
+			if (get_receiver(state.from, state.message_id) != state) continue;
 
 			//無通信60秒で破棄
 			if (now - state.last_activity_nano >= no_communication_discard_ms * 1000000L) {
-				receiver_map.remove(key);
+				remove_receiver(state.from, state.message_id);
 				continue;
 			}
 
 			//0x06送信後の無進展30秒で破棄
 			if (state.resend_request_sent && now - state.last_progress_nano >= no_progress_discard_ms * 1000000L) {
-				receiver_map.remove(key);
+				remove_receiver(state.from, state.message_id);
 				continue;
 			}
 
@@ -1265,10 +1287,17 @@ public class RNTP {
 		}
 
 		//完了保持の期限切れ
-		Iterator<java.util.Map.Entry<ReceiverKey, Long>> iterator = completed_map.entrySet().iterator();
-		while (iterator.hasNext()) {
-			if (now >= iterator.next().getValue()) {
-				iterator.remove();
+		Iterator<java.util.Map.Entry<SocketAddress, HashMap<Long, Long>>> source_iterator = completed_map.entrySet().iterator();
+		while (source_iterator.hasNext()) {
+			java.util.Map.Entry<SocketAddress, HashMap<Long, Long>> source_entry = source_iterator.next();
+			Iterator<java.util.Map.Entry<Long, Long>> iterator = source_entry.getValue().entrySet().iterator();
+			while (iterator.hasNext()) {
+				if (now >= iterator.next().getValue()) {
+					iterator.remove();
+				}
+			}
+			if (source_entry.getValue().isEmpty()) {
+				source_iterator.remove();
 			}
 		}
 	}
