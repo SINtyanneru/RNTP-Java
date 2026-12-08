@@ -116,17 +116,21 @@ public class Main {
 		String host = args[2];
 		int port = Integer.parseInt(args[3]);
 		int message_count = Integer.parseInt(args[4]);
-		int message_size = (args.length >= 6 ? Integer.parseInt(args[5]) : 1024) * 1024;
+		int message_size = 1024 * 1024;
+		boolean congestion = false;
+		for (int i = 5; i < args.length; i++) {
+			if (args[i].equals("congestion")) {
+				congestion = true;
+			} else {
+				message_size = Integer.parseInt(args[i]) * 1024;
+			}
+		}
 
 		final CountDownLatch latch = new CountDownLatch(message_count);
 		final AtomicInteger failure_count = new AtomicInteger(0);
 		final java.util.concurrent.Semaphore concurrency_semaphore = new java.util.concurrent.Semaphore(16);
 
 		RNTP rntp = new RNTP(my_port);
-		boolean congestion = false;
-		for (String arg : args) {
-			if (arg.equals("congestion")) congestion = true;
-		}
 		rntp.set_congestion_control_enable(congestion);
 		System.out.println("congestion control: " + (congestion ? "on" : "off"));
 		rntp.set_send_listener(new RNTP.SendListener() {
