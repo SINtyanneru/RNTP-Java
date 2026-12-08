@@ -103,7 +103,7 @@ public class Main {
 			Thread.sleep(1000);
 			long bytes = received_bytes.get();
 			if (bytes != last_bytes) {
-				System.out.println("received: " + received_count.get() + " messages, " + bytes + " bytes (+" + (bytes - last_bytes) + " B/s)");
+				System.out.println("received: " + received_count.get() + " messages, " + bytes + " bytes (+" + (bytes - last_bytes) + " B/s), packets: " + rntp.get_stat_received_packets() + ", decodes: " + rntp.get_stat_decodes());
 				last_bytes = bytes;
 			}
 		}
@@ -119,6 +119,7 @@ public class Main {
 
 		final CountDownLatch latch = new CountDownLatch(message_count);
 		final AtomicInteger failure_count = new AtomicInteger(0);
+		final java.util.concurrent.Semaphore concurrency_semaphore = new java.util.concurrent.Semaphore(16);
 
 		RNTP rntp = new RNTP(my_port);
 		boolean congestion = false;
@@ -130,12 +131,14 @@ public class Main {
 		rntp.set_send_listener(new RNTP.SendListener() {
 			@Override
 			public void on_send_success(long message_id) {
+				concurrency_semaphore.release();
 				latch.countDown();
 			}
 
 			@Override
 			public void on_send_failure(long message_id) {
 				failure_count.incrementAndGet();
+				concurrency_semaphore.release();
 				latch.countDown();
 			}
 		});
@@ -149,6 +152,7 @@ public class Main {
 		InetSocketAddress dest = new InetSocketAddress(host, port);
 		long start = System.nanoTime();
 		for (int i = 0; i < message_count; i++) {
+			concurrency_semaphore.acquire();
 			rntp.send(dest, data);
 		}
 		boolean finished = latch.await(120, TimeUnit.SECONDS);
@@ -160,6 +164,7 @@ public class Main {
 		if (elapsed_ms > 0) {
 			System.out.println("throughput: " + (total_bytes * 8 / elapsed_ms / 1000) + " Mbps (" + (total_bytes / elapsed_ms / 1000) + " MB/s)");
 		}
+		System.out.println("sent packets: " + rntp.get_stat_sent_packets() + ", resend rounds: " + rntp.get_stat_resend_rounds());
 		rntp.stop();
 	}
 
