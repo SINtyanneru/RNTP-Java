@@ -162,6 +162,8 @@ public class RNTP {
 		int packet_window = 200; //10msあたりに送ってよいパケット数
 		long next_pacing_nano; //次にパケットを送ってよい時刻
 		long last_shrink_nano; //最後に窓を狭めた時刻
+		long rate_sample_nano; //レート計測の開始時刻
+		long rate_sample_packets; //計測期間に届いたパケット数
 		long last_pacing_nano; //最後にトークンを補充した時刻
 		double pacing_tokens; //トークンバケット
 	}
@@ -236,6 +238,7 @@ public class RNTP {
 		boolean started; //輻輳制御で待機中はfalse
 		boolean first_send_done; //初回送信（0x07まで）を送り切った
 		long round_sent_count; //今のラウンドで送ったブロックパケット数
+		long last_delivered_total; //前回フィードバック時点で受信側に届いていた累計（レート計測用）
 		java.util.ArrayDeque<byte[]> pacing_queue = new java.util.ArrayDeque<byte[]>();
 		java.util.HashSet<Long> queued_seq_set = new java.util.HashSet<Long>(); //ペーシングキューに入っているseq（重複再送の防止）
 	}
@@ -757,42 +760,63 @@ public class RNTP {
 		}
 	}
 
-	//輻輳制御: 順調な既読で窓を広げる（届いたパケット数に比例）
-	private void congestion_on_success(InetSocketAddress dest, long delivered_packets) {
-		if (congestion_control_enable == false) return;
-		CongestionState congestion = congestion_map.get(dest);
-		if (congestion == null) return;
-		if (congestion.inflight_limit < 48) congestion.inflight_limit++;
-		int growth = (int) Math.min(congestion.packet_window / 4, Math.max(5, delivered_packets / 150));
-		congestion.packet_window += growth;
-		if (congestion.packet_window > 4000) congestion.packet_window = 4000;
-	}
-
-	//輻輳制御: 再送要求ではそのラウンドの欠損率に応じて窓を狭める
-	private void congestion_on_resend(InetSocketAddress dest, int missing_count, long round_sent_count) {
-		if (congestion_control_enable == false) return;
-		CongestionState congestion = congestion_map.get(dest);
-		if (congestion == null) return;
+	//輻輳制御: 届いたパケット数から実効レートを測り、窓を直接合わせる
+	private void congestion_rate_sample(CongestionState congestion, long delivered_packets) {
 		long now = System.nanoTime();
-		if (now - congestion.last_shrink_nano < 50 * 1000000L) return;
+		if (congestion.rate_sample_nano == 0) {
+			congestion.rate_sample_nano = now;
+			congestion.rate_sample_packets = 0;
+		}
+		congestion.rate_sample_packets += delivered_packets;
+		long elapsed = now - congestion.rate_sample_nano;
+		if (elapsed < 200 * 1000000L) return;
 
-		//小さい再送ラウンドの欠損率はノイズが大きいので窓の判断に使わない
-		if (round_sent_count < 100) return;
-		double loss_ratio = (double) missing_count / (double) round_sent_count;
-		if (loss_ratio > 1.0) loss_ratio = 1.0;
-		if (loss_ratio < 0.02) {
-			//FECと再送で吸収できる範囲なので狭めない
+		//標本が少なすぎるときは窓を動かさない（転送の切れ目での誤判定防止）
+		if (congestion.rate_sample_packets < 500) {
+			congestion.rate_sample_nano = now;
+			congestion.rate_sample_packets = 0;
 			return;
 		}
-		congestion.last_shrink_nano = now;
-		stat_congestion_shrinks++;
-		if (loss_ratio < 0.1) {
-			congestion.packet_window = Math.max(50, congestion.packet_window * 7 / 10);
-			congestion.inflight_limit = Math.max(1, congestion.inflight_limit - 1);
-		} else {
-			congestion.packet_window = Math.max(50, congestion.packet_window / 2);
-			congestion.inflight_limit = Math.max(1, congestion.inflight_limit / 2);
-		}
+		double rate_pps = (double) congestion.rate_sample_packets * 1000000000.0 / (double) elapsed;
+		congestion.rate_sample_nano = now;
+		congestion.rate_sample_packets = 0;
+
+		//窓はレートの15%増しを狙う（探りを入れる）。1回で動かす幅は半分〜2倍まで
+		int target = (int) (rate_pps * 0.0115);
+		int low = congestion.packet_window * 7 / 10;
+		int high = congestion.packet_window * 2;
+		if (target < low) target = low;
+		if (target > high) target = high;
+		if (target < 50) target = 50;
+		if (target > 4000) target = 4000;
+		congestion.packet_window = target;
+	}
+
+	//輻輳制御: 既読では届いた増分をレート計測へ入れる
+	private void congestion_on_success(SenderState state) {
+		if (congestion_control_enable == false) return;
+		CongestionState congestion = congestion_map.get(state.dest);
+		if (congestion == null) return;
+		if (congestion.inflight_limit < 48) congestion.inflight_limit++;
+		long delivered_total = state.group_total * (state.k + state.m);
+		congestion_rate_sample(congestion, delivered_total - state.last_delivered_total);
+		state.last_delivered_total = delivered_total;
+	}
+
+	//輻輳制御: 再送要求では届いた増分をレート計測へ入れ、欠損が重いときだけ窓を狭める
+	private void congestion_on_resend(SenderState state, int missing_count, long round_sent_count) {
+		if (congestion_control_enable == false) return;
+		CongestionState congestion = congestion_map.get(state.dest);
+		if (congestion == null) return;
+
+		//受信側に届いている累計は「全ブロック数 - 欠けているデータブロック数」で近似する
+		long delivered_total = state.group_total * (state.k + state.m) - missing_count;
+		long delta = delivered_total - state.last_delivered_total;
+		if (delta < 0) delta = 0;
+		congestion_rate_sample(congestion, delta);
+		state.last_delivered_total = delivered_total;
+
+		//欠損による縮小はしない（届いたレートが落ちれば窓も追随する）
 	}
 
 	//輻輳制御: 再送要求・タイムアウトで窓を狭める（短時間の連続縮小は間引く）
@@ -839,7 +863,7 @@ public class RNTP {
 			}
 		}
 
-		congestion_on_success(state.dest, state.group_total * (state.k + state.m));
+		congestion_on_success(state);
 
 		if (send_listener != null) {
 			send_listener.on_send_success(state.message_id);
@@ -1049,7 +1073,7 @@ public class RNTP {
 			state.round_sent_count = 0;
 			return;
 		}
-		congestion_on_resend(state.dest, state.pending_resend_set.size(), state.round_sent_count);
+		congestion_on_resend(state, state.pending_resend_set.size(), state.round_sent_count);
 		state.round_sent_count = 0;
 		for (Long seq : state.pending_resend_set) {
 			enqueue_block_packet(state, build_block_packet(state, seq));
