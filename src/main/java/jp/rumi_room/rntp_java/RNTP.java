@@ -182,6 +182,7 @@ public class RNTP {
 		//グループごとのブロック（遅延確保。nullは未受信）
 		byte[][][] group_data_block_list; //[g][i]
 		byte[][][] group_parity_block_list; //[g][r]
+		int[] group_received_count_list; //グループごとの受信済み実ブロック数
 		boolean[] group_done_list;
 		int done_group_count;
 
@@ -249,6 +250,8 @@ public class RNTP {
 		//ノンブロッキングのUDPチャンネルを開いて待ち受ける（bind失敗はここで例外）
 		channel = DatagramChannel.open();
 		channel.setOption(java.net.StandardSocketOptions.SO_REUSEADDR, true);
+		channel.setOption(java.net.StandardSocketOptions.SO_RCVBUF, 8 * 1024 * 1024);
+		channel.setOption(java.net.StandardSocketOptions.SO_SNDBUF, 8 * 1024 * 1024);
 		channel.configureBlocking(false);
 		channel.bind(new InetSocketAddress(PORT));
 
@@ -519,19 +522,46 @@ public class RNTP {
 		long g = seq / (k + m);
 		long t = seq % (k + m);
 
-		ByteBuffer buffer = ByteBuffer.allocate(77).order(ByteOrder.BIG_ENDIAN);
+		byte[] packet = new byte[77];
+		packet[0] = (byte) (t < k ? 0x03 : 0x04);
+		put_long_be(packet, 1, state.message_id);
+		put_int_be(packet, 9, (int) seq);
 		if (t < k) {
-			buffer.put((byte) 0x03);
-			buffer.putLong(state.message_id);
-			buffer.putInt((int) seq);
-			buffer.put(state.data_block_list[(int) (g * k + t)]);
+			System.arraycopy(state.data_block_list[(int) (g * k + t)], 0, packet, 13, 64);
 		} else {
-			buffer.put((byte) 0x04);
-			buffer.putLong(state.message_id);
-			buffer.putInt((int) seq);
-			buffer.put(state.parity_block_list[(int) g][(int) (t - k)]);
+			System.arraycopy(state.parity_block_list[(int) g][(int) (t - k)], 0, packet, 13, 64);
 		}
-		return buffer.array();
+		return packet;
+	}
+
+	private static void put_long_be(byte[] data, int offset, long value) {
+		for (int i = 7; i >= 0; i--) {
+			data[offset + i] = (byte) value;
+			value >>>= 8;
+		}
+	}
+
+	private static void put_int_be(byte[] data, int offset, int value) {
+		for (int i = 3; i >= 0; i--) {
+			data[offset + i] = (byte) value;
+			value >>>= 8;
+		}
+	}
+
+	private static long get_long_be(byte[] data, int offset) {
+		long value = 0;
+		for (int i = 0; i < 8; i++) {
+			value = (value << 8) | (data[offset + i] & 0xFFL);
+		}
+		return value;
+	}
+
+	private static long get_uint_be(byte[] data, int offset) {
+		long value = 0;
+		for (int i = 0; i < 4; i++) {
+			value = (value << 8) | (data[offset + i] & 0xFFL);
+		}
+		return value;
 	}
 
 	//0x01を送る
@@ -716,7 +746,7 @@ public class RNTP {
 			//受信準備完了
 			case 0x02: {
 				if (received_data.length != 9) break;
-				long message_id = ByteBuffer.wrap(received_data, 1, 8).order(ByteOrder.BIG_ENDIAN).getLong();
+				long message_id = get_long_be(received_data, 1);
 				process_ready_packet(message_id, from);
 				break;
 			}
@@ -736,7 +766,7 @@ public class RNTP {
 			//既読
 			case 0x05: {
 				if (received_data.length != 9) break;
-				long message_id = ByteBuffer.wrap(received_data, 1, 8).order(ByteOrder.BIG_ENDIAN).getLong();
+				long message_id = get_long_be(received_data, 1);
 				process_receipt_packet(message_id, from);
 				break;
 			}
@@ -750,7 +780,7 @@ public class RNTP {
 			//送信終了
 			case 0x07: {
 				if (received_data.length != 9) break;
-				long message_id = ByteBuffer.wrap(received_data, 1, 8).order(ByteOrder.BIG_ENDIAN).getLong();
+				long message_id = get_long_be(received_data, 1);
 				process_end_packet(message_id, from);
 				break;
 			}
@@ -793,9 +823,8 @@ public class RNTP {
 	//送信側: 0x06受信
 	private void process_resend_request_packet(byte[] received_data, SocketAddress from) {
 		if (received_data.length < 13) return;
-		ByteBuffer buffer = ByteBuffer.wrap(received_data).order(ByteOrder.BIG_ENDIAN);
-		long message_id = buffer.getLong(1);
-		long count = buffer.getInt(9) & 0xFFFFFFFFL;
+		long message_id = get_long_be(received_data, 1);
+		long count = get_uint_be(received_data, 9);
 		if (count == 0) return;
 		if (received_data.length != 13 + 4 * count) return;
 
@@ -819,7 +848,7 @@ public class RNTP {
 
 		//名指し番号の和集合をためて、少し待ってからまとめて再送する
 		for (long i = 0; i < count; i++) {
-			long seq = buffer.getInt((int) (13 + 4 * i)) & 0xFFFFFFFFL;
+			long seq = get_uint_be(received_data, (int) (13 + 4 * i));
 			if (is_expected_seq(seq, state.block_total, state.k, state.m)) {
 				state.pending_resend_set.add(seq);
 			}
@@ -848,9 +877,9 @@ public class RNTP {
 		if (received_data.length != 28) return;
 
 		int version = received_data[1] & 0xFF;
-		long message_id = ByteBuffer.wrap(received_data, 2, 8).order(ByteOrder.BIG_ENDIAN).getLong();
-		long reply_message_id = ByteBuffer.wrap(received_data, 10, 8).order(ByteOrder.BIG_ENDIAN).getLong();
-		long size = ByteBuffer.wrap(received_data, 18, 8).order(ByteOrder.BIG_ENDIAN).getLong();
+		long message_id = get_long_be(received_data, 2);
+		long reply_message_id = get_long_be(received_data, 10);
+		long size = get_long_be(received_data, 18);
 		int k_count = received_data[26] & 0xFF;
 		int m_count = received_data[27] & 0xFF;
 
@@ -905,6 +934,7 @@ public class RNTP {
 		state.group_total = group_total;
 		state.group_data_block_list = new byte[(int) group_total][k_count][];
 		state.group_parity_block_list = new byte[(int) group_total][m_count][];
+		state.group_received_count_list = new int[(int) group_total];
 		state.group_done_list = new boolean[(int) group_total];
 		state.last_activity_nano = System.nanoTime();
 		state.last_progress_nano = state.last_activity_nano;
@@ -916,9 +946,8 @@ public class RNTP {
 	//受信側: 0x03/0x04受信
 	private void process_block_packet(byte[] received_data, SocketAddress from, boolean is_parity) {
 		if (received_data.length != 77) return;
-		ByteBuffer buffer = ByteBuffer.wrap(received_data).order(ByteOrder.BIG_ENDIAN);
-		long message_id = buffer.getLong(1);
-		long seq = buffer.getInt(9) & 0xFFFFFFFFL;
+		long message_id = get_long_be(received_data, 1);
+		long seq = get_uint_be(received_data, 9);
 
 		ReceiverKey key = new ReceiverKey(from, message_id);
 		ReceiverState state = receiver_map.get(key);
@@ -949,6 +978,7 @@ public class RNTP {
 			}
 		}
 		if (is_new == false) return;
+		state.group_received_count_list[(int) g]++;
 
 		state.last_progress_nano = state.last_activity_nano;
 		//進展後も未完了なら、無進展2秒の0x06再送見張りを再開する
@@ -976,15 +1006,8 @@ public class RNTP {
 		int m = state.m;
 		long real_count = Math.min(k, state.block_total - (long) g * k);
 
-		int received_count = 0;
-		for (int i = 0; i < real_count; i++) {
-			if (state.group_data_block_list[g][i] != null) received_count++;
-		}
-		for (int r = 0; r < m; r++) {
-			if (state.group_parity_block_list[g][r] != null) received_count++;
-		}
 		//実ブロックがk'個未満なら復元できない（ダミーは既知ゼロとして数に入れない）
-		if (received_count < real_count) return false;
+		if (state.group_received_count_list[g] < real_count) return false;
 
 		//データが全部揃っていれば復号不要
 		boolean all_data = true;
@@ -1276,26 +1299,28 @@ public class RNTP {
 			process_inject_queue();
 			process_pacing();
 
-			//受信があれば読んで振り分ける
+			//受信があれば読んで振り分ける（読めるだけ全部読む）
 			for (SelectionKey key : selector.selectedKeys()) {
 				if (key.isReadable() == false) continue;
 
-				buffer.clear();
-				SocketAddress from;
-				try {
-					from = channel.receive(buffer);
-				} catch (IOException ex) {
-					ex.printStackTrace();
-					System.err.println("[ RNTP ] receive() Error!");
-					continue;
+				while (true) {
+					buffer.clear();
+					SocketAddress from;
+					try {
+						from = channel.receive(buffer);
+					} catch (IOException ex) {
+						ex.printStackTrace();
+						System.err.println("[ RNTP ] receive() Error!");
+						break;
+					}
+					if (from == null) break;
+
+					buffer.flip();
+					byte[] received_data = new byte[buffer.remaining()];
+					buffer.get(received_data);
+
+					process_packet(received_data, from);
 				}
-				if (from == null) continue;
-
-				buffer.flip();
-				byte[] received_data = new byte[buffer.remaining()];
-				buffer.get(received_data);
-
-				process_packet(received_data, from);
 			}
 			selector.selectedKeys().clear();
 
