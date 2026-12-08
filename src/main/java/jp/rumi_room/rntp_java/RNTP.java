@@ -8,9 +8,31 @@ import java.nio.ByteOrder;
 import java.nio.channels.DatagramChannel;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+import jp.rumi_room.rntp_java.Type.RNTPMessage;
 
 public class RNTP {
+	//受信コールバック
+	public interface MessageListener {
+		void on_message(RNTPMessage message);
+	}
+
+	//送信コールバック
+	public interface SendListener {
+		void on_send_success(long message_id);
+		void on_send_failure(long message_id);
+	}
+
 	private final int PORT;
 	private DatagramChannel channel;
 	private Selector selector;
@@ -18,18 +40,152 @@ public class RNTP {
 	private Thread loop_worker;
 	private volatile boolean loop_worker_enable = true;
 
-	//送信待ちキュー（send/reply の類はここに積まれ、イベントループが送る）
-	private final ConcurrentLinkedQueue<SendTask> send_queue = new ConcurrentLinkedQueue<SendTask>();
+	private MessageListener message_listener;
+	private SendListener send_listener;
 
-	//送信待ちの1件分
-	private static class SendTask {
+	//設定
+	private int default_k = 10;
+	private int default_m = 3;
+	private long max_message_size = 16L * 1024 * 1024;
+	private int max_inflight_per_source = 64;
+	private boolean congestion_control_enable = false;
+
+	//タイマー（ミリ秒、RCK-4第7.1節）
+	private long retransmit_ms = 5000;
+	private long reorder_grace_ms = 100;
+	private long end_loss_ms = 2000;
+	private long resend_request_ms = 2000;
+	private long no_progress_discard_ms = 30000;
+	private long no_communication_discard_ms = 60000;
+	private long completed_retention_ms = 120000;
+	private long total_timeout_ms = 60000;
+	private int max_no_response_count = 5;
+	private int max_round_count = 10;
+	private long resend_coalesce_ms = 20;
+
+	private final SecureRandom random = new SecureRandom();
+
+	//利用側スレッドからの送信要求キュー
+	private final ConcurrentLinkedQueue<SendRequest> send_request_queue = new ConcurrentLinkedQueue<SendRequest>();
+
+	//送信中・受信中・完了保持の状態（イベントループスレッドだけが触る）
+	private final HashMap<Long, SenderState> sender_map = new HashMap<Long, SenderState>();
+	private final HashMap<ReceiverKey, ReceiverState> receiver_map = new HashMap<ReceiverKey, ReceiverState>();
+	private final HashMap<ReceiverKey, Long> completed_map = new HashMap<ReceiverKey, Long>();
+	private final HashMap<SocketAddress, AdaptiveState> adaptive_map = new HashMap<SocketAddress, AdaptiveState>();
+	private final HashMap<SocketAddress, CongestionState> congestion_map = new HashMap<SocketAddress, CongestionState>();
+
+	//返信待ち（send_and_wait）
+	private final HashMap<Long, Waiter> waiter_map = new HashMap<Long, Waiter>();
+
+	//送信要求
+	private static class SendRequest {
+		final long message_id;
+		final InetSocketAddress dest;
 		final byte[] data;
-		final SocketAddress dest;
+		final long reply_to_id;
 
-		SendTask(byte[] data, SocketAddress dest) {
-			this.data = data;
+		SendRequest(long message_id, InetSocketAddress dest, byte[] data, long reply_to_id) {
+			this.message_id = message_id;
 			this.dest = dest;
+			this.data = data;
+			this.reply_to_id = reply_to_id;
 		}
+	}
+
+	//返信待ち
+	private static class Waiter {
+		final CountDownLatch latch = new CountDownLatch(1);
+		RNTPMessage reply_message;
+		boolean failed;
+	}
+
+	//適応mの状態（宛先ごと）
+	private static class AdaptiveState {
+		int current_m;
+		int clean_streak;
+
+		AdaptiveState(int default_m) {
+			this.current_m = default_m;
+		}
+	}
+
+	//輻輳制御の状態（宛先ごと）
+	private static class CongestionState {
+		int inflight_limit = 4;
+	}
+
+	//受信側のキー（送信元アドレス、メッセージID）
+	private static class ReceiverKey {
+		final SocketAddress from;
+		final long message_id;
+
+		ReceiverKey(SocketAddress from, long message_id) {
+			this.from = from;
+			this.message_id = message_id;
+		}
+
+		@Override
+		public boolean equals(Object other) {
+			if (other instanceof ReceiverKey == false) return false;
+			ReceiverKey key = (ReceiverKey) other;
+			return message_id == key.message_id && from.equals(key.from);
+		}
+
+		@Override
+		public int hashCode() {
+			return from.hashCode() * 31 + Long.hashCode(message_id);
+		}
+	}
+
+	//送信側の状態
+	private static class SenderState {
+		long message_id;
+		InetSocketAddress dest;
+		byte[] data;
+		long reply_to_id;
+		int k;
+		int m;
+		long block_total; //N
+		long group_total; //G
+		byte[][] data_block_list; //N個
+		byte[][][] parity_block_list; //グループごとm個
+
+		boolean waiting_ready = true; //true: 0x02待ち、false: 既読待ち
+		long start_nano;
+		long retransmit_deadline_nano;
+		boolean response_since_send;
+		int no_response_count;
+		int round_count;
+		boolean resend_request_received;
+		TreeSet<Long> pending_resend_set = new TreeSet<Long>();
+		long resend_deadline_nano; //0なら未設定
+		boolean started; //輻輳制御で待機中はfalse
+	}
+
+	//受信側の状態
+	private static class ReceiverState {
+		SocketAddress from;
+		long message_id;
+		long reply_to_id;
+		long size;
+		int k;
+		int m;
+		long block_total; //N
+		long group_total; //G
+
+		//グループごとのブロック（遅延確保。nullは未受信）
+		byte[][][] group_data_block_list; //[g][i]
+		byte[][][] group_parity_block_list; //[g][r]
+		boolean[] group_done_list;
+		int done_group_count;
+
+		boolean end_received;
+		long grace_deadline_nano; //0x07受信後の欠け判定時刻。0なら未設定
+		long last_activity_nano;
+		long last_progress_nano;
+		long resend_request_deadline_nano; //0x06再送時刻。0なら未設定
+		boolean resend_request_sent;
 	}
 
 	/**
@@ -41,19 +197,60 @@ public class RNTP {
 		this.PORT = port;
 	}
 
+	public void set_message_listener(MessageListener listener) {
+		this.message_listener = listener;
+	}
+
+	public void set_send_listener(SendListener listener) {
+		this.send_listener = listener;
+	}
+
+	public void set_default_k(int k) {
+		this.default_k = k;
+	}
+
+	public void set_default_m(int m) {
+		this.default_m = m;
+	}
+
+	public void set_max_message_size(long max_message_size) {
+		this.max_message_size = max_message_size;
+	}
+
+	public void set_max_inflight_per_source(int max_inflight_per_source) {
+		this.max_inflight_per_source = max_inflight_per_source;
+	}
+
+	public void set_congestion_control_enable(boolean enable) {
+		this.congestion_control_enable = enable;
+	}
+
+	//タイマーの設定（テスト・調整用）
+	void set_timer_ms(long retransmit_ms, long reorder_grace_ms, long end_loss_ms, long resend_request_ms, long no_progress_discard_ms, long no_communication_discard_ms, long completed_retention_ms, long total_timeout_ms) {
+		this.retransmit_ms = retransmit_ms;
+		this.reorder_grace_ms = reorder_grace_ms;
+		this.end_loss_ms = end_loss_ms;
+		this.resend_request_ms = resend_request_ms;
+		this.no_progress_discard_ms = no_progress_discard_ms;
+		this.no_communication_discard_ms = no_communication_discard_ms;
+		this.completed_retention_ms = completed_retention_ms;
+		this.total_timeout_ms = total_timeout_ms;
+	}
+
 	/**
 	 * RNTPを開始します
 	 */
 	public void start() throws IOException {
 		//ノンブロッキングのUDPチャンネルを開いて待ち受ける（bind失敗はここで例外）
 		channel = DatagramChannel.open();
+		channel.setOption(java.net.StandardSocketOptions.SO_REUSEADDR, true);
 		channel.configureBlocking(false);
 		channel.bind(new InetSocketAddress(PORT));
 
 		selector = Selector.open();
 		channel.register(selector, SelectionKey.OP_READ);
 
-		//イベントループ（受信・送信キュー・タイマーを1スレッドで回す）
+		//イベントループ（受信・送信要求・タイマーを1スレッドで回す）
 		loop_worker = new Thread(new Runnable() {
 			@Override
 			public void run() {
@@ -90,89 +287,900 @@ public class RNTP {
 		}
 	}
 
-	//送信キューに積む（イベントループ以外から呼んでよい）
-	void send_raw(byte[] data, SocketAddress dest) {
-		send_queue.add(new SendTask(data, dest));
+	//メッセージIDを生成する（0は予約値なので生成し直す）
+	private long generate_message_id() {
+		long id;
+		do {
+			id = random.nextLong();
+		} while (id == 0);
+		return id;
+	}
+
+	/**
+	 * 相手へ送る。返信は期待しない。成功・失敗はSendListenerで通知される。
+	 * 
+	 * @return メッセージID
+	 */
+	public long send(InetSocketAddress dest, byte[] data) {
+		return send_internal(dest, data, 0);
+	}
+
+	/**
+	 * 送信して返信を待つ（同期ブロック）。
+	 * 
+	 * @return 返信メッセージ。タイムアウト・送信失敗の場合はnull
+	 */
+	public RNTPMessage send_and_wait(InetSocketAddress dest, byte[] data, long timeout_ms) {
+		long message_id = generate_message_id();
+		Waiter waiter = new Waiter();
+		synchronized (waiter_map) {
+			waiter_map.put(message_id, waiter);
+		}
+		send_request_queue.add(new SendRequest(message_id, dest, data, 0));
+		if (selector != null) {
+			selector.wakeup();
+		}
+
+		try {
+			waiter.latch.await(timeout_ms, TimeUnit.MILLISECONDS);
+		} catch (InterruptedException ex) {
+			Thread.currentThread().interrupt();
+		}
+		synchronized (waiter_map) {
+			waiter_map.remove(message_id);
+		}
+		if (waiter.failed) return null;
+		return waiter.reply_message;
+	}
+
+	//RNTPMessage.reply()から呼ばれる返信送信
+	public void send_reply(InetSocketAddress dest, byte[] data, long reply_to_id) {
+		send_internal(dest, data, reply_to_id);
+	}
+
+	private long send_internal(InetSocketAddress dest, byte[] data, long reply_to_id) {
+		long message_id = generate_message_id();
+		send_request_queue.add(new SendRequest(message_id, dest, data, reply_to_id));
+		if (selector != null) {
+			selector.wakeup();
+		}
+		return message_id;
+	}
+
+	//パケットを実際に送る（テストでは差し替える）
+	void output_packet(byte[] data, SocketAddress dest) {
+		try {
+			channel.send(ByteBuffer.wrap(data), dest);
+		} catch (IOException ex) {
+			ex.printStackTrace();
+			System.err.println("[ RNTP ] send() Error!");
+		}
+	}
+
+	//受信パケットを注入する（テスト用。イベントループ側で処理する）
+	void inject_packet(byte[] data, SocketAddress from) {
+		inject_queue.add(new InjectedPacket(data, from));
 		if (selector != null) {
 			selector.wakeup();
 		}
 	}
 
-	//一番近いタイマー期限までの待ち時間（ミリ秒）。期限が無ければ0（無期限待ち）
-	private long next_timer_deadline_ms() {
-		//TODO: 送信中・受信中の状態から期限を集めて一番近いものを返す
-		return 0;
+	private static class InjectedPacket {
+		final byte[] data;
+		final SocketAddress from;
+
+		InjectedPacket(byte[] data, SocketAddress from) {
+			this.data = data;
+			this.from = from;
+		}
 	}
 
-	//期限が来たタイマーの処理
-	private void process_timers() {
-		//TODO: 再送・猶予・破棄などの期限処理
+	private final ConcurrentLinkedQueue<InjectedPacket> inject_queue = new ConcurrentLinkedQueue<InjectedPacket>();
+
+	private void process_inject_queue() {
+		InjectedPacket packet;
+		while ((packet = inject_queue.poll()) != null) {
+			process_packet(packet.data, packet.from);
+		}
 	}
 
-	//送信キューに積まれたものを全部送る
-	private void process_send_queue() {
-		SendTask task;
-		while ((task = send_queue.poll()) != null) {
-			try {
-				channel.send(ByteBuffer.wrap(task.data), task.dest);
-			} catch (IOException ex) {
-				ex.printStackTrace();
-				System.err.println("[ RNTP ] send() Error!");
+	//送信要求を処理して送信状態を作る
+	private void process_send_request_queue() {
+		SendRequest request;
+		while ((request = send_request_queue.poll()) != null) {
+			start_sender(request);
+		}
+	}
+
+	private void start_sender(SendRequest request) {
+		int k = default_k;
+		int m = current_m_for(request.dest, k);
+
+		//通し番号空間を超えるメッセージは即座にエラーとする（第9章）
+		long block_total = (request.data.length + 63L) / 64L;
+		long group_total = (block_total + k - 1) / k;
+		if (group_total * (k + m) > 4294967296L) {
+			fail_sender_immediate(request.message_id);
+			return;
+		}
+
+		SenderState state = new SenderState();
+		state.message_id = request.message_id;
+		state.dest = request.dest;
+		state.data = request.data;
+		state.reply_to_id = request.reply_to_id;
+		state.k = k;
+		state.m = m;
+		state.block_total = block_total;
+		state.group_total = group_total;
+		state.start_nano = System.nanoTime();
+
+		//データブロックに分割する（最終ブロックはゼロ埋め）
+		state.data_block_list = new byte[(int) block_total][64];
+		for (int i = 0; i < block_total; i++) {
+			int offset = i * 64;
+			int length = Math.min(64, request.data.length - offset);
+			System.arraycopy(request.data, offset, state.data_block_list[i], 0, length);
+		}
+
+		//グループごとにパリティを生成する（末尾グループはゼロ埋めダミー込み）
+		state.parity_block_list = new byte[(int) group_total][m][64];
+		for (int g = 0; g < group_total; g++) {
+			byte[][] group_block_list = new byte[k][64];
+			for (int i = 0; i < k; i++) {
+				long index = (long) g * k + i;
+				if (index < block_total) {
+					group_block_list[i] = state.data_block_list[(int) index];
+				}
+			}
+			state.parity_block_list[g] = ReedSolomon.encode(group_block_list, k, m, 64);
+		}
+
+		sender_map.put(state.message_id, state);
+
+		//輻輳制御が有効なら同時送信上限まで待機させる
+		if (congestion_control_enable && count_started_sender(request.dest) >= congestion_limit_for(request.dest)) {
+			state.started = false;
+			return;
+		}
+		begin_sender(state);
+	}
+
+	//0x01を送って送信を開始する
+	private void begin_sender(SenderState state) {
+		state.started = true;
+		state.start_nano = System.nanoTime();
+		send_start_packet(state);
+		state.response_since_send = false;
+		state.retransmit_deadline_nano = System.nanoTime() + jittered_retransmit_nano();
+	}
+
+	private int count_started_sender(InetSocketAddress dest) {
+		int count = 0;
+		for (SenderState state : sender_map.values()) {
+			if (state.started && state.dest.equals(dest)) count++;
+		}
+		return count;
+	}
+
+	private int congestion_limit_for(InetSocketAddress dest) {
+		CongestionState congestion = congestion_map.get(dest);
+		if (congestion == null) {
+			congestion = new CongestionState();
+			congestion_map.put(dest, congestion);
+		}
+		return congestion.inflight_limit;
+	}
+
+	//宛先の現在のm（適応m適用後）
+	private int current_m_for(InetSocketAddress dest, int k) {
+		AdaptiveState adaptive = adaptive_map.get(dest);
+		if (adaptive == null) {
+			adaptive = new AdaptiveState(default_m);
+			adaptive_map.put(dest, adaptive);
+		}
+		int m = adaptive.current_m;
+		if (m > 10) m = 10;
+		if (k + m > 255) m = 255 - k;
+		return m;
+	}
+
+	//再送間隔（5秒±10%ジッタ）
+	private long jittered_retransmit_nano() {
+		double factor = 0.9 + random.nextDouble() * 0.2;
+		return (long) (retransmit_ms * 1000000.0 * factor);
+	}
+
+	//期待集合の通し番号かどうか
+	private boolean is_expected_seq(long seq, long block_total, int k, int m) {
+		long group_total = (block_total + k - 1) / k;
+		if (group_total == 0) return false;
+		long g = seq / (k + m);
+		if (g >= group_total) return false;
+		long t = seq % (k + m);
+		if (t < k) {
+			return t < Math.min(k, block_total - g * k);
+		}
+		return t - k < m;
+	}
+
+	//通し番号のパケットを組み立てる
+	private byte[] build_block_packet(SenderState state, long seq) {
+		int k = state.k;
+		int m = state.m;
+		long g = seq / (k + m);
+		long t = seq % (k + m);
+
+		ByteBuffer buffer = ByteBuffer.allocate(77).order(ByteOrder.BIG_ENDIAN);
+		if (t < k) {
+			buffer.put((byte) 0x03);
+			buffer.putLong(state.message_id);
+			buffer.putInt((int) seq);
+			buffer.put(state.data_block_list[(int) (g * k + t)]);
+		} else {
+			buffer.put((byte) 0x04);
+			buffer.putLong(state.message_id);
+			buffer.putInt((int) seq);
+			buffer.put(state.parity_block_list[(int) g][(int) (t - k)]);
+		}
+		return buffer.array();
+	}
+
+	//0x01を送る
+	private void send_start_packet(SenderState state) {
+		ByteBuffer buffer = ByteBuffer.allocate(28).order(ByteOrder.BIG_ENDIAN);
+		buffer.put((byte) 0x01);
+		buffer.put((byte) 0x01);
+		buffer.putLong(state.message_id);
+		buffer.putLong(state.reply_to_id);
+		buffer.putLong(state.data.length);
+		buffer.put((byte) state.k);
+		buffer.put((byte) state.m);
+		output_packet(buffer.array(), state.dest);
+	}
+
+	//全ブロックと0x07を送る
+	private void send_all_block(SenderState state) {
+		int k = state.k;
+		int m = state.m;
+		for (long g = 0; g < state.group_total; g++) {
+			long real_count = Math.min(k, state.block_total - g * k);
+			for (long i = 0; i < real_count; i++) {
+				output_packet(build_block_packet(state, g * (k + m) + i), state.dest);
+			}
+			for (int r = 0; r < m; r++) {
+				output_packet(build_block_packet(state, g * (k + m) + k + r), state.dest);
+			}
+		}
+		send_simple_packet(0x07, state.message_id, state.dest);
+	}
+
+	//9バイトの単純信号（0x02/0x05/0x07）を送る
+	private void send_simple_packet(int type, long message_id, SocketAddress dest) {
+		ByteBuffer buffer = ByteBuffer.allocate(9).order(ByteOrder.BIG_ENDIAN);
+		buffer.put((byte) type);
+		buffer.putLong(message_id);
+		output_packet(buffer.array(), dest);
+	}
+
+	//送信成功
+	private void succeed_sender(SenderState state) {
+		sender_map.remove(state.message_id);
+
+		//適応m: 再送要求のない完了が続いたら緩やかに下げる
+		AdaptiveState adaptive = adaptive_map.get(state.dest);
+		if (adaptive != null) {
+			if (state.resend_request_received == false) {
+				adaptive.clean_streak++;
+				if (adaptive.clean_streak >= 50 && adaptive.current_m > default_m) {
+					adaptive.current_m--;
+					adaptive.clean_streak = 0;
+				}
+			} else {
+				adaptive.clean_streak = 0;
+			}
+		}
+
+		//輻輳制御: 順調な既読で上限を広げる
+		if (congestion_control_enable) {
+			CongestionState congestion = congestion_map.get(state.dest);
+			if (congestion != null) congestion.inflight_limit++;
+		}
+
+		if (send_listener != null) {
+			send_listener.on_send_success(state.message_id);
+		}
+		start_waiting_sender(state.dest);
+	}
+
+	//送信失敗
+	private void fail_sender(SenderState state) {
+		sender_map.remove(state.message_id);
+
+		if (congestion_control_enable) {
+			CongestionState congestion = congestion_map.get(state.dest);
+			if (congestion != null) {
+				congestion.inflight_limit = Math.max(1, congestion.inflight_limit / 2);
+			}
+		}
+
+		Waiter waiter;
+		synchronized (waiter_map) {
+			waiter = waiter_map.get(state.message_id);
+		}
+		if (waiter != null) {
+			waiter.failed = true;
+			waiter.latch.countDown();
+		}
+		if (send_listener != null) {
+			send_listener.on_send_failure(state.message_id);
+		}
+		start_waiting_sender(state.dest);
+	}
+
+	private void fail_sender_immediate(long message_id) {
+		Waiter waiter;
+		synchronized (waiter_map) {
+			waiter = waiter_map.get(message_id);
+		}
+		if (waiter != null) {
+			waiter.failed = true;
+			waiter.latch.countDown();
+		}
+		if (send_listener != null) {
+			send_listener.on_send_failure(message_id);
+		}
+	}
+
+	//輻輳制御で待機中の送信を開始する
+	private void start_waiting_sender(InetSocketAddress dest) {
+		if (congestion_control_enable == false) return;
+		for (SenderState state : sender_map.values()) {
+			if (state.started == false && state.dest.equals(dest)) {
+				if (count_started_sender(dest) >= congestion_limit_for(dest)) return;
+				begin_sender(state);
 			}
 		}
 	}
 
+	//再送ラウンドを数え、上限に達したら失敗にする
+	private boolean count_round(SenderState state) {
+		state.round_count++;
+		long elapsed_ms = (System.nanoTime() - state.start_nano) / 1000000L;
+		if (state.round_count >= max_round_count || elapsed_ms >= total_timeout_ms) {
+			fail_sender(state);
+			return false;
+		}
+		return true;
+	}
+
 	//受信したパケットを種別で振り分ける
 	private void process_packet(byte[] received_data, SocketAddress from) {
-		if (received_data.length == 0) return;
+		if (received_data.length < 9) return;
 
 		int type = received_data[0] & 0xFF;
 		switch (type) {
 			//送信開始
 			case 0x01: {
-				if (received_data.length != 28) break;
-
-				int version = received_data[1] & 0xFF;
-				if (version == 0x01) break;
-
-				long message_id = ByteBuffer.wrap(received_data, 2, 8).order(ByteOrder.BIG_ENDIAN).getLong();
-				long reply_message_id = ByteBuffer.wrap(received_data, 10, 8).order(ByteOrder.BIG_ENDIAN).getLong();
-				long size = ByteBuffer.wrap(received_data, 18, 8).order(ByteOrder.BIG_ENDIAN).getLong();
-				int k_count = received_data[26] & 0xFF;
-				int m_count = received_data[27] & 0xFF;
-
-				
+				process_start_packet(received_data, from);
 				break;
 			}
 
 			//受信準備完了
 			case 0x02: {
+				if (received_data.length != 9) break;
+				long message_id = ByteBuffer.wrap(received_data, 1, 8).order(ByteOrder.BIG_ENDIAN).getLong();
+				process_ready_packet(message_id, from);
 				break;
 			}
 
 			//データ
 			case 0x03: {
+				process_block_packet(received_data, from, false);
 				break;
 			}
 
 			//パリティ
 			case 0x04: {
+				process_block_packet(received_data, from, true);
 				break;
 			}
 
 			//既読
 			case 0x05: {
+				if (received_data.length != 9) break;
+				long message_id = ByteBuffer.wrap(received_data, 1, 8).order(ByteOrder.BIG_ENDIAN).getLong();
+				process_receipt_packet(message_id, from);
 				break;
 			}
 
 			//再送要求
 			case 0x06: {
+				process_resend_request_packet(received_data, from);
 				break;
 			}
 
 			//送信終了
 			case 0x07: {
+				if (received_data.length != 9) break;
+				long message_id = ByteBuffer.wrap(received_data, 1, 8).order(ByteOrder.BIG_ENDIAN).getLong();
+				process_end_packet(message_id, from);
 				break;
+			}
+
+			default: {
+				//未知の信号タイプは無視する
+				break;
+			}
+		}
+	}
+
+	//送信側: 0x02受信
+	private void process_ready_packet(long message_id, SocketAddress from) {
+		SenderState state = sender_map.get(message_id);
+		if (state == null || state.started == false) return;
+		if (state.dest.equals(from) == false) return;
+
+		state.response_since_send = true;
+		state.no_response_count = 0;
+
+		if (state.waiting_ready) {
+			state.waiting_ready = false;
+			send_all_block(state);
+		} else {
+			//既読待ち中の0x02は0x07未達を意味するので全パケットを再送する
+			if (count_round(state) == false) return;
+			send_all_block(state);
+		}
+		state.retransmit_deadline_nano = System.nanoTime() + jittered_retransmit_nano();
+	}
+
+	//送信側: 0x05受信
+	private void process_receipt_packet(long message_id, SocketAddress from) {
+		SenderState state = sender_map.get(message_id);
+		if (state == null || state.started == false) return;
+		if (state.dest.equals(from) == false) return;
+		succeed_sender(state);
+	}
+
+	//送信側: 0x06受信
+	private void process_resend_request_packet(byte[] received_data, SocketAddress from) {
+		if (received_data.length < 13) return;
+		ByteBuffer buffer = ByteBuffer.wrap(received_data).order(ByteOrder.BIG_ENDIAN);
+		long message_id = buffer.getLong(1);
+		long count = buffer.getInt(9) & 0xFFFFFFFFL;
+		if (count == 0) return;
+		if (received_data.length != 13 + 4 * count) return;
+
+		SenderState state = sender_map.get(message_id);
+		if (state == null || state.started == false) return;
+		if (state.dest.equals(from) == false) return;
+
+		state.response_since_send = true;
+		state.no_response_count = 0;
+		state.resend_request_received = true;
+
+		//適応m: 0x06を受けたら以後のメッセージのmを即時1増やす
+		AdaptiveState adaptive = adaptive_map.get(state.dest);
+		if (adaptive != null) {
+			int cap = Math.min(10, 255 - state.k);
+			if (adaptive.current_m < cap) adaptive.current_m++;
+		}
+
+		//名指し番号の和集合をためて、少し待ってからまとめて再送する
+		for (long i = 0; i < count; i++) {
+			long seq = buffer.getInt((int) (13 + 4 * i)) & 0xFFFFFFFFL;
+			if (is_expected_seq(seq, state.block_total, state.k, state.m)) {
+				state.pending_resend_set.add(seq);
+			}
+		}
+		if (state.pending_resend_set.isEmpty() == false && state.resend_deadline_nano == 0) {
+			state.resend_deadline_nano = System.nanoTime() + resend_coalesce_ms * 1000000L;
+		}
+	}
+
+	//送信側: たまった再送要求を送る
+	private void flush_pending_resend(SenderState state) {
+		state.resend_deadline_nano = 0;
+		if (state.pending_resend_set.isEmpty()) return;
+		if (count_round(state) == false) return;
+
+		for (Long seq : state.pending_resend_set) {
+			output_packet(build_block_packet(state, seq), state.dest);
+		}
+		state.pending_resend_set.clear();
+		send_simple_packet(0x07, state.message_id, state.dest);
+		state.retransmit_deadline_nano = System.nanoTime() + jittered_retransmit_nano();
+	}
+
+	//受信側: 0x01受信
+	private void process_start_packet(byte[] received_data, SocketAddress from) {
+		if (received_data.length != 28) return;
+
+		int version = received_data[1] & 0xFF;
+		long message_id = ByteBuffer.wrap(received_data, 2, 8).order(ByteOrder.BIG_ENDIAN).getLong();
+		long reply_message_id = ByteBuffer.wrap(received_data, 10, 8).order(ByteOrder.BIG_ENDIAN).getLong();
+		long size = ByteBuffer.wrap(received_data, 18, 8).order(ByteOrder.BIG_ENDIAN).getLong();
+		int k_count = received_data[26] & 0xFF;
+		int m_count = received_data[27] & 0xFF;
+
+		ReceiverKey key = new ReceiverKey(from, message_id);
+
+		//重複0x01への3分岐応答
+		if (completed_map.containsKey(key)) {
+			send_simple_packet(0x05, message_id, from);
+			return;
+		}
+		ReceiverState existing = receiver_map.get(key);
+		if (existing != null) {
+			if (existing.size != size || existing.k != k_count || existing.m != m_count) {
+				//サイズ/k/mの異なる0x01は先のものを保持して無視する
+				return;
+			}
+			existing.last_activity_nano = System.nanoTime();
+			if (existing.end_received) {
+				send_missing_request(existing);
+			} else {
+				send_simple_packet(0x02, message_id, from);
+			}
+			return;
+		}
+
+		//第8章の検証（通らなければ沈黙＝拒否）
+		if (version != 0x01) return;
+		if (message_id == 0) return;
+		if (k_count == 0) return;
+		if (k_count + m_count > 255) return;
+		if (Long.compareUnsigned(size, max_message_size) > 0) return;
+
+		long block_total = (size + 63) / 64;
+		long group_total = (block_total + k_count - 1) / k_count;
+		if (group_total * (k_count + m_count) > 4294967296L) return;
+
+		//送信元ごとの同時進行中メッセージ数の上限
+		int inflight_count = 0;
+		for (ReceiverState state : receiver_map.values()) {
+			if (state.from.equals(from)) inflight_count++;
+		}
+		if (inflight_count >= max_inflight_per_source) return;
+
+		ReceiverState state = new ReceiverState();
+		state.from = from;
+		state.message_id = message_id;
+		state.reply_to_id = reply_message_id;
+		state.size = size;
+		state.k = k_count;
+		state.m = m_count;
+		state.block_total = block_total;
+		state.group_total = group_total;
+		state.group_data_block_list = new byte[(int) group_total][k_count][];
+		state.group_parity_block_list = new byte[(int) group_total][m_count][];
+		state.group_done_list = new boolean[(int) group_total];
+		state.last_activity_nano = System.nanoTime();
+		state.last_progress_nano = state.last_activity_nano;
+
+		receiver_map.put(key, state);
+		send_simple_packet(0x02, message_id, from);
+	}
+
+	//受信側: 0x03/0x04受信
+	private void process_block_packet(byte[] received_data, SocketAddress from, boolean is_parity) {
+		if (received_data.length != 77) return;
+		ByteBuffer buffer = ByteBuffer.wrap(received_data).order(ByteOrder.BIG_ENDIAN);
+		long message_id = buffer.getLong(1);
+		long seq = buffer.getInt(9) & 0xFFFFFFFFL;
+
+		ReceiverKey key = new ReceiverKey(from, message_id);
+		ReceiverState state = receiver_map.get(key);
+		if (state == null) return;
+
+		int k = state.k;
+		int m = state.m;
+		if (is_expected_seq(seq, state.block_total, k, m) == false) return;
+
+		long g = seq / (k + m);
+		long t = seq % (k + m);
+		boolean seq_is_parity = t >= k;
+		if (seq_is_parity != is_parity) return;
+
+		state.last_activity_nano = System.nanoTime();
+
+		byte[] body = Arrays.copyOfRange(received_data, 13, 77);
+		boolean is_new = false;
+		if (seq_is_parity) {
+			if (state.group_parity_block_list[(int) g][(int) (t - k)] == null) {
+				state.group_parity_block_list[(int) g][(int) (t - k)] = body;
+				is_new = true;
+			}
+		} else {
+			if (state.group_data_block_list[(int) g][(int) t] == null) {
+				state.group_data_block_list[(int) g][(int) t] = body;
+				is_new = true;
+			}
+		}
+		if (is_new == false) return;
+
+		state.last_progress_nano = state.last_activity_nano;
+		state.resend_request_deadline_nano = 0;
+
+		//グループの復元と完了判定を試みる
+		if (state.group_done_list[(int) g] == false) {
+			if (try_decode_group(state, (int) g)) {
+				state.group_done_list[(int) g] = true;
+				state.done_group_count++;
+			}
+		}
+		if (state.done_group_count == state.group_total) {
+			complete_receiver(state);
+		}
+	}
+
+	//グループの復元を試みる。揃えばtrue
+	private boolean try_decode_group(ReceiverState state, int g) {
+		int k = state.k;
+		int m = state.m;
+		long real_count = Math.min(k, state.block_total - (long) g * k);
+
+		int received_count = 0;
+		for (int i = 0; i < real_count; i++) {
+			if (state.group_data_block_list[g][i] != null) received_count++;
+		}
+		for (int r = 0; r < m; r++) {
+			if (state.group_parity_block_list[g][r] != null) received_count++;
+		}
+		//実ブロックがk'個未満なら復元できない（ダミーは既知ゼロとして数に入れない）
+		if (received_count < real_count) return false;
+
+		//データが全部揃っていれば復号不要
+		boolean all_data = true;
+		for (int i = 0; i < real_count; i++) {
+			if (state.group_data_block_list[g][i] == null) all_data = false;
+		}
+		if (all_data) return true;
+
+		//k行を集める（データ行・パリティ行・ダミー行）
+		ArrayList<byte[]> row_block_list = new ArrayList<byte[]>();
+		ArrayList<Integer> row_index_list = new ArrayList<Integer>();
+		ArrayList<Boolean> row_is_parity_list = new ArrayList<Boolean>();
+		for (int i = 0; i < k; i++) {
+			if (row_block_list.size() >= k) break;
+			if (i < real_count) {
+				if (state.group_data_block_list[g][i] != null) {
+					row_block_list.add(state.group_data_block_list[g][i]);
+					row_index_list.add(i);
+					row_is_parity_list.add(false);
+				}
+			} else {
+				//ゼロ埋めダミーは既知
+				row_block_list.add(new byte[64]);
+				row_index_list.add(i);
+				row_is_parity_list.add(false);
+			}
+		}
+		for (int r = 0; r < m && row_block_list.size() < k; r++) {
+			if (state.group_parity_block_list[g][r] != null) {
+				row_block_list.add(state.group_parity_block_list[g][r]);
+				row_index_list.add(r);
+				row_is_parity_list.add(true);
+			}
+		}
+		if (row_block_list.size() < k) return false;
+
+		int[] index_array = new int[k];
+		boolean[] parity_array = new boolean[k];
+		for (int i = 0; i < k; i++) {
+			index_array[i] = row_index_list.get(i);
+			parity_array[i] = row_is_parity_list.get(i);
+		}
+		byte[][] decoded = ReedSolomon.decode(row_block_list.toArray(new byte[0][]), index_array, parity_array, k, m, 64);
+		if (decoded == null) return false;
+
+		for (int i = 0; i < real_count; i++) {
+			state.group_data_block_list[g][i] = decoded[i];
+		}
+		return true;
+	}
+
+	//受信側: 0x07受信
+	private void process_end_packet(long message_id, SocketAddress from) {
+		ReceiverKey key = new ReceiverKey(from, message_id);
+		ReceiverState state = receiver_map.get(key);
+		if (state == null) return;
+
+		state.last_activity_nano = System.nanoTime();
+		if (state.end_received == false) {
+			state.end_received = true;
+			if (state.group_total == 0) {
+				complete_receiver(state);
+				return;
+			}
+			state.grace_deadline_nano = System.nanoTime() + reorder_grace_ms * 1000000L;
+		}
+	}
+
+	//欠けているデータブロック番号を0x06で名指しする
+	private void send_missing_request(ReceiverState state) {
+		ArrayList<Long> missing_list = new ArrayList<Long>();
+		for (int g = 0; g < state.group_total; g++) {
+			if (state.group_done_list[g]) continue;
+			long real_count = Math.min(state.k, state.block_total - (long) g * state.k);
+			for (int i = 0; i < real_count; i++) {
+				if (state.group_data_block_list[g][i] == null) {
+					missing_list.add((long) g * (state.k + state.m) + i);
+				}
+			}
+		}
+		if (missing_list.isEmpty()) return;
+
+		//1200バイト（最大296個）ごとに分けて送る
+		for (int offset = 0; offset < missing_list.size(); offset += 296) {
+			int count = Math.min(296, missing_list.size() - offset);
+			ByteBuffer buffer = ByteBuffer.allocate(13 + 4 * count).order(ByteOrder.BIG_ENDIAN);
+			buffer.put((byte) 0x06);
+			buffer.putLong(state.message_id);
+			buffer.putInt(count);
+			for (int i = 0; i < count; i++) {
+				buffer.putInt(missing_list.get(offset + i).intValue());
+			}
+			output_packet(buffer.array(), state.from);
+		}
+
+		state.resend_request_sent = true;
+		state.resend_request_deadline_nano = System.nanoTime() + resend_request_ms * 1000000L;
+	}
+
+	//受信完了: 組み立てて0x05を送り、利用側へ渡す
+	private void complete_receiver(ReceiverState state) {
+		ReceiverKey key = new ReceiverKey(state.from, state.message_id);
+		receiver_map.remove(key);
+		completed_map.put(key, System.nanoTime() + completed_retention_ms * 1000000L);
+
+		byte[] data = new byte[(int) state.size];
+		for (int g = 0; g < state.group_total; g++) {
+			long real_count = Math.min(state.k, state.block_total - (long) g * state.k);
+			for (int i = 0; i < real_count; i++) {
+				int offset = (g * state.k + i) * 64;
+				int length = Math.min(64, (int) state.size - offset);
+				System.arraycopy(state.group_data_block_list[g][i], 0, data, offset, length);
+			}
+		}
+
+		send_simple_packet(0x05, state.message_id, state.from);
+
+		RNTPMessage message = new RNTPMessage((InetSocketAddress) state.from, data, state.message_id, state.reply_to_id);
+		message.set_node(this);
+
+		//返信待ちがあればそちらへ渡す
+		Waiter waiter = null;
+		if (state.reply_to_id != 0) {
+			synchronized (waiter_map) {
+				waiter = waiter_map.get(state.reply_to_id);
+			}
+		}
+		if (waiter != null) {
+			waiter.reply_message = message;
+			waiter.latch.countDown();
+			return;
+		}
+		if (message_listener != null) {
+			message_listener.on_message(message);
+		}
+	}
+
+	//一番近いタイマー期限までの待ち時間（ミリ秒）。期限が無ければ-1、期限超過は0
+	private long next_timer_wait_ms() {
+		long now = System.nanoTime();
+		long nearest = Long.MAX_VALUE;
+
+		for (SenderState state : sender_map.values()) {
+			if (state.started == false) continue;
+			nearest = Math.min(nearest, state.retransmit_deadline_nano);
+			if (state.resend_deadline_nano != 0) {
+				nearest = Math.min(nearest, state.resend_deadline_nano);
+			}
+		}
+		for (ReceiverState state : receiver_map.values()) {
+			if (state.grace_deadline_nano != 0) {
+				nearest = Math.min(nearest, state.grace_deadline_nano);
+			}
+			if (state.resend_request_deadline_nano != 0) {
+				nearest = Math.min(nearest, state.resend_request_deadline_nano);
+			}
+			if (state.end_received == false) {
+				nearest = Math.min(nearest, state.last_activity_nano + end_loss_ms * 1000000L);
+			}
+			if (state.resend_request_sent) {
+				nearest = Math.min(nearest, state.last_progress_nano + no_progress_discard_ms * 1000000L);
+			}
+			nearest = Math.min(nearest, state.last_activity_nano + no_communication_discard_ms * 1000000L);
+		}
+		for (Long expiry : completed_map.values()) {
+			nearest = Math.min(nearest, expiry);
+		}
+
+		if (nearest == Long.MAX_VALUE) return -1;
+		long wait_nano = nearest - now;
+		if (wait_nano <= 0) return 0;
+		return (wait_nano + 999999L) / 1000000L;
+	}
+
+	//期限が来たタイマーの処理
+	private void process_timers() {
+		long now = System.nanoTime();
+
+		//送信側
+		for (SenderState state : new ArrayList<SenderState>(sender_map.values())) {
+			if (sender_map.containsKey(state.message_id) == false) continue;
+			if (state.started == false) continue;
+
+			if (state.resend_deadline_nano != 0 && now >= state.resend_deadline_nano) {
+				flush_pending_resend(state);
+				if (sender_map.containsKey(state.message_id) == false) continue;
+			}
+
+			if (now >= state.retransmit_deadline_nano) {
+				if (state.response_since_send == false) {
+					state.no_response_count++;
+					if (state.no_response_count >= max_no_response_count) {
+						fail_sender(state);
+						continue;
+					}
+				}
+				if (count_round(state) == false) continue;
+				send_start_packet(state);
+				state.response_since_send = false;
+				state.retransmit_deadline_nano = now + jittered_retransmit_nano();
+			}
+		}
+
+		//受信側
+		for (ReceiverState state : new ArrayList<ReceiverState>(receiver_map.values())) {
+			ReceiverKey key = new ReceiverKey(state.from, state.message_id);
+			if (receiver_map.containsKey(key) == false) continue;
+
+			//無通信60秒で破棄
+			if (now - state.last_activity_nano >= no_communication_discard_ms * 1000000L) {
+				receiver_map.remove(key);
+				continue;
+			}
+
+			//0x06送信後の無進展30秒で破棄
+			if (state.resend_request_sent && now - state.last_progress_nano >= no_progress_discard_ms * 1000000L) {
+				receiver_map.remove(key);
+				continue;
+			}
+
+			//0x07紛失対策: 最終パケットから2秒無通信なら0x07を受けたものとして判定する
+			if (state.end_received == false && now - state.last_activity_nano >= end_loss_ms * 1000000L) {
+				state.end_received = true;
+				if (state.group_total == 0) {
+					complete_receiver(state);
+					continue;
+				}
+				state.grace_deadline_nano = now;
+			}
+
+			//並び替え猶予後の欠け判定
+			if (state.grace_deadline_nano != 0 && now >= state.grace_deadline_nano) {
+				state.grace_deadline_nano = 0;
+				if (state.done_group_count == state.group_total) {
+					complete_receiver(state);
+					continue;
+				}
+				send_missing_request(state);
+			}
+
+			//0x06再送（無進展2秒）
+			if (state.resend_request_deadline_nano != 0 && now >= state.resend_request_deadline_nano) {
+				send_missing_request(state);
+			}
+		}
+
+		//完了保持の期限切れ
+		Iterator<java.util.Map.Entry<ReceiverKey, Long>> iterator = completed_map.entrySet().iterator();
+		while (iterator.hasNext()) {
+			if (now >= iterator.next().getValue()) {
+				iterator.remove();
 			}
 		}
 	}
@@ -181,16 +1189,24 @@ public class RNTP {
 		ByteBuffer buffer = ByteBuffer.allocate(65535);
 
 		while (loop_worker_enable) {
+			long wait_ms = next_timer_wait_ms();
 			try {
-				selector.select(next_timer_deadline_ms());
+				if (wait_ms < 0) {
+					selector.select(0);
+				} else if (wait_ms == 0) {
+					selector.selectNow();
+				} else {
+					selector.select(wait_ms);
+				}
 			} catch (IOException ex) {
 				ex.printStackTrace();
 				System.err.println("[ RNTP ] select() Error!");
 				break;
 			}
 
-			//送信キューを先に流す
-			process_send_queue();
+			//送信要求を処理する
+			process_send_request_queue();
+			process_inject_queue();
 
 			//受信があれば読んで振り分ける
 			for (SelectionKey key : selector.selectedKeys()) {

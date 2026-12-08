@@ -1,0 +1,255 @@
+package jp.rumi_room.rntp_java;
+
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+import jp.rumi_room.rntp_java.Type.RNTPMessage;
+import junit.framework.TestCase;
+
+//2ノード間の往復テスト。実UDPの代わりに注入フックでパケットを渡す。
+public class LoopbackTest extends TestCase {
+	//相手ノードへパケットを横流しするテスト用ノード
+	private static class TestNode extends RNTP {
+		TestNode peer;
+		InetSocketAddress my_address;
+		HashSet<Integer> drop_type_set = new HashSet<Integer>();
+		int drop_block_count = 0;
+
+		TestNode(int port) {
+			super(port);
+		}
+
+		@Override
+		void output_packet(byte[] data, SocketAddress dest) {
+			int type = data[0] & 0xFF;
+			if (drop_type_set.contains(type)) return;
+			if ((type == 0x03 || type == 0x04) && drop_block_count > 0) {
+				drop_block_count--;
+				return;
+			}
+			peer.inject_packet(data, my_address);
+		}
+	}
+
+	private TestNode node_a;
+	private TestNode node_b;
+	private InetSocketAddress address_a;
+	private InetSocketAddress address_b;
+
+	private static int port_counter = 61000;
+
+	@Override
+	protected void setUp() throws Exception {
+		address_a = new InetSocketAddress("127.0.0.1", 60001);
+		address_b = new InetSocketAddress("127.0.0.1", 60002);
+
+		port_counter += 2;
+		node_a = new TestNode(port_counter);
+		node_b = new TestNode(port_counter + 1);
+		node_a.peer = node_b;
+		node_a.my_address = address_a;
+		node_b.peer = node_a;
+		node_b.my_address = address_b;
+
+		//タイマーを短くする
+		node_a.set_timer_ms(300, 50, 300, 300, 5000, 10000, 5000, 10000);
+		node_b.set_timer_ms(300, 50, 300, 300, 5000, 10000, 5000, 10000);
+
+		node_a.start();
+		node_b.start();
+	}
+
+	@Override
+	protected void tearDown() {
+		node_a.stop();
+		node_b.stop();
+	}
+
+	public void test_send_and_receive() throws Exception {
+		final CountDownLatch latch = new CountDownLatch(1);
+		final RNTPMessage[] received = new RNTPMessage[1];
+		node_b.set_message_listener(new RNTP.MessageListener() {
+			@Override
+			public void on_message(RNTPMessage message) {
+				received[0] = message;
+				latch.countDown();
+			}
+		});
+
+		byte[] data = "hello rntp".getBytes(StandardCharsets.UTF_8);
+		node_a.send(address_b, data);
+
+		assertTrue(latch.await(5, TimeUnit.SECONDS));
+		assertTrue(Arrays.equals(data, received[0].get_data()));
+		assertEquals(address_a, received[0].get_from());
+	}
+
+	public void test_large_message() throws Exception {
+		final CountDownLatch latch = new CountDownLatch(1);
+		final RNTPMessage[] received = new RNTPMessage[1];
+		node_b.set_message_listener(new RNTP.MessageListener() {
+			@Override
+			public void on_message(RNTPMessage message) {
+				received[0] = message;
+				latch.countDown();
+			}
+		});
+
+		byte[] data = new byte[100000];
+		for (int i = 0; i < data.length; i++) {
+			data[i] = (byte) (i * 31 + 7);
+		}
+		node_a.send(address_b, data);
+
+		assertTrue(latch.await(10, TimeUnit.SECONDS));
+		assertTrue(Arrays.equals(data, received[0].get_data()));
+	}
+
+	public void test_empty_message() throws Exception {
+		final CountDownLatch latch = new CountDownLatch(1);
+		final RNTPMessage[] received = new RNTPMessage[1];
+		node_b.set_message_listener(new RNTP.MessageListener() {
+			@Override
+			public void on_message(RNTPMessage message) {
+				received[0] = message;
+				latch.countDown();
+			}
+		});
+
+		node_a.send(address_b, new byte[0]);
+
+		assertTrue(latch.await(5, TimeUnit.SECONDS));
+		assertEquals(0, received[0].get_data().length);
+	}
+
+	public void test_send_and_wait_reply() throws Exception {
+		node_b.set_message_listener(new RNTP.MessageListener() {
+			@Override
+			public void on_message(RNTPMessage message) {
+				String text = new String(message.get_data(), StandardCharsets.UTF_8);
+				message.reply(("reply: " + text).getBytes(StandardCharsets.UTF_8));
+			}
+		});
+
+		RNTPMessage reply = node_a.send_and_wait(address_b, "ping".getBytes(StandardCharsets.UTF_8), 5000);
+		assertNotNull(reply);
+		assertEquals("reply: ping", new String(reply.get_data(), StandardCharsets.UTF_8));
+	}
+
+	public void test_block_loss_recovery_by_parity() throws Exception {
+		final CountDownLatch latch = new CountDownLatch(1);
+		final RNTPMessage[] received = new RNTPMessage[1];
+		node_b.set_message_listener(new RNTP.MessageListener() {
+			@Override
+			public void on_message(RNTPMessage message) {
+				received[0] = message;
+				latch.countDown();
+			}
+		});
+
+		//最初の2ブロックを落とす（パリティで復元できる範囲）
+		node_a.drop_block_count = 2;
+
+		byte[] data = new byte[5000];
+		for (int i = 0; i < data.length; i++) {
+			data[i] = (byte) (i * 17 + 3);
+		}
+		node_a.send(address_b, data);
+
+		assertTrue(latch.await(10, TimeUnit.SECONDS));
+		assertTrue(Arrays.equals(data, received[0].get_data()));
+	}
+
+	public void test_end_loss_recovery() throws Exception {
+		final CountDownLatch latch = new CountDownLatch(1);
+		final RNTPMessage[] received = new RNTPMessage[1];
+		node_b.set_message_listener(new RNTP.MessageListener() {
+			@Override
+			public void on_message(RNTPMessage message) {
+				received[0] = message;
+				latch.countDown();
+			}
+		});
+
+		//0x07を全部落とす。パリティ復元で完了するか、0x07紛失対策で回復する
+		node_a.drop_type_set.add(0x07);
+
+		byte[] data = new byte[3000];
+		for (int i = 0; i < data.length; i++) {
+			data[i] = (byte) (i * 13 + 1);
+		}
+		node_a.send(address_b, data);
+
+		assertTrue(latch.await(10, TimeUnit.SECONDS));
+		assertTrue(Arrays.equals(data, received[0].get_data()));
+	}
+
+	public void test_resend_request_recovery() throws Exception {
+		final CountDownLatch latch = new CountDownLatch(1);
+		final RNTPMessage[] received = new RNTPMessage[1];
+		node_b.set_message_listener(new RNTP.MessageListener() {
+			@Override
+			public void on_message(RNTPMessage message) {
+				received[0] = message;
+				latch.countDown();
+			}
+		});
+
+		//最初の5ブロックを落とす（パリティだけでは復元できず0x06再送で回復する）
+		node_a.drop_block_count = 5;
+
+		byte[] data = new byte[640];
+		for (int i = 0; i < data.length; i++) {
+			data[i] = (byte) (i * 7 + 5);
+		}
+		node_a.send(address_b, data);
+
+		assertTrue(latch.await(10, TimeUnit.SECONDS));
+		assertTrue(Arrays.equals(data, received[0].get_data()));
+	}
+
+	public void test_oversize_rejected() throws Exception {
+		node_b.set_max_message_size(100);
+
+		final CountDownLatch latch = new CountDownLatch(1);
+		node_a.set_send_listener(new RNTP.SendListener() {
+			@Override
+			public void on_send_success(long message_id) {
+			}
+
+			@Override
+			public void on_send_failure(long message_id) {
+				latch.countDown();
+			}
+		});
+
+		node_a.send(address_b, new byte[200]);
+
+		assertTrue(latch.await(10, TimeUnit.SECONDS));
+	}
+
+	public void test_unreachable_failure() throws Exception {
+		final CountDownLatch latch = new CountDownLatch(1);
+		node_a.set_send_listener(new RNTP.SendListener() {
+			@Override
+			public void on_send_success(long message_id) {
+			}
+
+			@Override
+			public void on_send_failure(long message_id) {
+				latch.countDown();
+			}
+		});
+
+		//0x01を全部落とす（相手に届かない）
+		node_a.drop_type_set.add(0x01);
+		node_a.send(address_b, "lost".getBytes(StandardCharsets.UTF_8));
+
+		assertTrue(latch.await(10, TimeUnit.SECONDS));
+	}
+}
