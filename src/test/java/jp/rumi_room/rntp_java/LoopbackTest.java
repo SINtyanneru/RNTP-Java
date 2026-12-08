@@ -233,6 +233,39 @@ public class LoopbackTest extends TestCase {
 		assertTrue(latch.await(10, TimeUnit.SECONDS));
 	}
 
+	public void test_congestion_control() throws Exception {
+		node_a.set_congestion_control_enable(true);
+
+		final int message_count = 6;
+		final CountDownLatch latch = new CountDownLatch(message_count);
+		final java.util.concurrent.ConcurrentHashMap<Integer, byte[]> received_map = new java.util.concurrent.ConcurrentHashMap<Integer, byte[]>();
+		node_b.set_message_listener(new RNTP.MessageListener() {
+			@Override
+			public void on_message(RNTPMessage message) {
+				received_map.put(message.get_data()[0] & 0xFF, message.get_data());
+				latch.countDown();
+			}
+		});
+
+		for (int i = 0; i < message_count; i++) {
+			byte[] data = new byte[5000];
+			data[0] = (byte) i;
+			for (int j = 1; j < data.length; j++) {
+				data[j] = (byte) (i * 40 + j);
+			}
+			node_a.send(address_b, data);
+		}
+
+		assertTrue(latch.await(15, TimeUnit.SECONDS));
+		assertEquals(message_count, received_map.size());
+		for (int i = 0; i < message_count; i++) {
+			byte[] data = received_map.get(i);
+			assertNotNull(data);
+			assertEquals(5000, data.length);
+			assertEquals((byte) (i * 40 + 100), data[100]);
+		}
+	}
+
 	public void test_unreachable_failure() throws Exception {
 		final CountDownLatch latch = new CountDownLatch(1);
 		node_a.set_send_listener(new RNTP.SendListener() {
