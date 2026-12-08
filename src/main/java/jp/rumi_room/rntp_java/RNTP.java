@@ -159,7 +159,7 @@ public class RNTP {
 	//輻輳制御の状態（宛先ごと）
 	private static class CongestionState {
 		int inflight_limit = 8; //同時送信メッセージ数の上限
-		int packet_window = 400; //10msあたりに送ってよいパケット数
+		int packet_window = 700; //10msあたりに送ってよいパケット数
 		long next_pacing_nano; //次にパケットを送ってよい時刻
 		long last_shrink_nano; //最後に窓を狭めた時刻
 		long cumulative_delivered; //届いたパケットの累計（レート計測用）
@@ -795,7 +795,7 @@ public class RNTP {
 		CongestionState congestion = congestion_map.get(state.dest);
 		if (congestion == null) return;
 		if (congestion.inflight_limit < 48) congestion.inflight_limit++;
-		congestion.packet_window = Math.min(4000, congestion.packet_window + Math.max(5, congestion.packet_window / 20));
+		congestion.packet_window = Math.min(4000, congestion.packet_window + Math.max(5, congestion.packet_window / 10));
 		long delivered_total = state.group_total * (state.k + state.m);
 		congestion_rate_sample(congestion, delivered_total - state.last_delivered_total);
 		state.last_delivered_total = delivered_total;
@@ -819,7 +819,7 @@ public class RNTP {
 			double loss_ratio = (double) missing_count / (double) round_sent_count;
 			if (loss_ratio > 1.0) loss_ratio = 1.0;
 			if (loss_ratio < 0.02) {
-				congestion.packet_window = Math.min(4000, congestion.packet_window + Math.max(5, congestion.packet_window / 20));
+				congestion.packet_window = Math.min(4000, congestion.packet_window + Math.max(5, congestion.packet_window / 10));
 			}
 			long now = System.nanoTime();
 			if (loss_ratio > 0.15 && now - congestion.last_shrink_nano >= 500 * 1000000L) {
