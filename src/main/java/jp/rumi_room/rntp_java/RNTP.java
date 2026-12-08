@@ -159,11 +159,11 @@ public class RNTP {
 	//輻輳制御の状態（宛先ごと）
 	private static class CongestionState {
 		int inflight_limit = 8; //同時送信メッセージ数の上限
-		int packet_window = 200; //10msあたりに送ってよいパケット数
+		int packet_window = 400; //10msあたりに送ってよいパケット数
 		long next_pacing_nano; //次にパケットを送ってよい時刻
 		long last_shrink_nano; //最後に窓を狭めた時刻
-		long rate_sample_nano; //レート計測の開始時刻
-		long rate_sample_packets; //計測期間に届いたパケット数
+		long cumulative_delivered; //届いたパケットの累計（レート計測用）
+		java.util.ArrayDeque<long[]> rate_history = new java.util.ArrayDeque<long[]>(); //{時刻, 累計}の履歴
 		long last_pacing_nano; //最後にトークンを補充した時刻
 		double pacing_tokens; //トークンバケット
 	}
@@ -760,30 +760,23 @@ public class RNTP {
 		}
 	}
 
-	//輻輳制御: 届いたパケット数から実効レートを測り、窓を直接合わせる
-	private void congestion_rate_sample(CongestionState congestion, long delivered_packets) {
+	//輻輳制御: 届いたパケットの累計から直近1秒の実効レートを測り、窓を直接合わせる
+	private void congestion_rate_sample(CongestionState congestion, long delivered_delta) {
 		long now = System.nanoTime();
-		if (congestion.rate_sample_nano == 0) {
-			congestion.rate_sample_nano = now;
-			congestion.rate_sample_packets = 0;
+		congestion.cumulative_delivered += delivered_delta;
+		congestion.rate_history.addLast(new long[] { now, congestion.cumulative_delivered });
+		while (congestion.rate_history.size() > 1 && now - congestion.rate_history.peekFirst()[0] > 1000000000L) {
+			congestion.rate_history.pollFirst();
 		}
-		congestion.rate_sample_packets += delivered_packets;
-		long elapsed = now - congestion.rate_sample_nano;
-		if (elapsed < 200 * 1000000L) return;
+		long[] oldest = congestion.rate_history.peekFirst();
+		long span = now - oldest[0];
+		if (span < 500 * 1000000L) return;
 
-		//標本が少なすぎるときは窓を動かさない（転送の切れ目での誤判定防止）
-		if (congestion.rate_sample_packets < 500) {
-			congestion.rate_sample_nano = now;
-			congestion.rate_sample_packets = 0;
-			return;
-		}
-		double rate_pps = (double) congestion.rate_sample_packets * 1000000000.0 / (double) elapsed;
-		congestion.rate_sample_nano = now;
-		congestion.rate_sample_packets = 0;
+		double rate_pps = (double) (congestion.cumulative_delivered - oldest[1]) * 1000000000.0 / (double) span;
 
-		//窓はレートの5%増しを狙う（探りを入れる）。1回で動かす幅は0.7〜2倍まで
-		int target = (int) (rate_pps * 0.0105);
-		int low = congestion.packet_window * 7 / 10;
+		//窓はレートの25%増しを狙う（探りを入れる）。1回で動かす幅は0.8〜2倍まで
+		int target = (int) (rate_pps * 0.0125);
+		int low = congestion.packet_window * 8 / 10;
 		int high = congestion.packet_window * 2;
 		if (target < low) target = low;
 		if (target > high) target = high;
