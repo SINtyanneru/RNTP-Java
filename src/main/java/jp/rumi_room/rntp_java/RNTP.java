@@ -118,6 +118,8 @@ public class RNTP {
 		int packet_window = 500; //10msあたりに送ってよいパケット数
 		long next_pacing_nano; //次にパケットを送ってよい時刻
 		long last_shrink_nano; //最後に窓を狭めた時刻
+		long last_pacing_nano; //最後にトークンを補充した時刻
+		double pacing_tokens; //トークンバケット
 	}
 
 	//受信状態の取得（送信元 -> ID の2段マップ）
@@ -636,7 +638,13 @@ public class RNTP {
 			CongestionState congestion = entry.getValue();
 			if (now < congestion.next_pacing_nano) continue;
 
-			int budget = Math.max(1, congestion.packet_window / 10);
+			//トークンバケット: 経過時間に応じて窓の割合で補充する（上限は窓1つ分）
+			if (congestion.last_pacing_nano == 0) congestion.last_pacing_nano = now;
+			double refill = (double) congestion.packet_window * (now - congestion.last_pacing_nano) / 10000000.0;
+			congestion.pacing_tokens = Math.min(congestion.packet_window, congestion.pacing_tokens + refill);
+			congestion.last_pacing_nano = now;
+			int budget = (int) congestion.pacing_tokens;
+			int budget_start = budget;
 			boolean remains = false;
 			ArrayList<SenderState> sender_list = new ArrayList<SenderState>();
 			for (SenderState state : sender_map.values()) {
@@ -654,6 +662,7 @@ public class RNTP {
 				}
 				if (progressed == false) break;
 			}
+			congestion.pacing_tokens -= (budget_start - budget);
 			for (SenderState state : sender_list) {
 				if (state.pacing_queue.isEmpty() == false) remains = true;
 			}
@@ -663,13 +672,14 @@ public class RNTP {
 		}
 	}
 
-	//輻輳制御: 順調な既読で窓を広げる
-	private void congestion_on_success(InetSocketAddress dest) {
+	//輻輳制御: 順調な既読で窓を広げる（届いたパケット数に比例）
+	private void congestion_on_success(InetSocketAddress dest, long delivered_packets) {
 		if (congestion_control_enable == false) return;
 		CongestionState congestion = congestion_map.get(dest);
 		if (congestion == null) return;
-		congestion.inflight_limit++;
-		congestion.packet_window += Math.max(10, congestion.packet_window / 4);
+		if (congestion.inflight_limit < 32) congestion.inflight_limit++;
+		int growth = (int) Math.min(congestion.packet_window / 2, Math.max(10, delivered_packets / 50));
+		congestion.packet_window += growth;
 		if (congestion.packet_window > 20000) congestion.packet_window = 20000;
 	}
 
@@ -679,14 +689,15 @@ public class RNTP {
 		CongestionState congestion = congestion_map.get(dest);
 		if (congestion == null) return;
 		long now = System.nanoTime();
-		if (now - congestion.last_shrink_nano < 100 * 1000000L) return;
+		if (now - congestion.last_shrink_nano < 200 * 1000000L) return;
 		congestion.last_shrink_nano = now;
 
 		double loss_ratio = total_count > 0 ? (double) missing_count / (double) total_count : 1.0;
 		if (loss_ratio < 0.02) {
-			congestion.packet_window = Math.max(50, congestion.packet_window * 9 / 10);
+			//FECと再送で吸収できる範囲なので狭めない
+			return;
 		} else if (loss_ratio < 0.1) {
-			congestion.packet_window = Math.max(50, congestion.packet_window * 3 / 4);
+			congestion.packet_window = Math.max(50, congestion.packet_window * 8 / 10);
 			congestion.inflight_limit = Math.max(1, congestion.inflight_limit - 1);
 		} else {
 			congestion.packet_window = Math.max(50, congestion.packet_window / 2);
@@ -700,7 +711,7 @@ public class RNTP {
 		CongestionState congestion = congestion_map.get(dest);
 		if (congestion == null) return;
 		long now = System.nanoTime();
-		if (now - congestion.last_shrink_nano < 100 * 1000000L) return;
+		if (now - congestion.last_shrink_nano < 200 * 1000000L) return;
 		congestion.last_shrink_nano = now;
 		congestion.inflight_limit = Math.max(1, congestion.inflight_limit / 2);
 		congestion.packet_window = Math.max(50, congestion.packet_window / 2);
@@ -737,7 +748,7 @@ public class RNTP {
 			}
 		}
 
-		congestion_on_success(state.dest);
+		congestion_on_success(state.dest, state.group_total * (state.k + state.m));
 
 		if (send_listener != null) {
 			send_listener.on_send_success(state.message_id);
