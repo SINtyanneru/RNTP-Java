@@ -39,11 +39,17 @@ class GF256 {
 	}
 
 	static int div(int a, int b) {
+		if (b == 0) {
+			throw new ArithmeticException("GF256 division by zero");
+		}
 		if (a == 0) return 0;
 		return EXP[LOG[a] - LOG[b] + 255];
 	}
 
 	static int inv(int a) {
+		if (a == 0) {
+			throw new ArithmeticException("GF256 inverse of zero");
+		}
 		return EXP[255 - LOG[a]];
 	}
 }
